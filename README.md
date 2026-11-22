@@ -2,22 +2,17 @@
 
 # 🔐 SwitchBot Keypad Bridge
 
-**Use a SwitchBot Keypad locally, with or without a SwitchBot Lock.**
+**Use a SwitchBot Keypad locally, with no SwitchBot Lock and no cloud.**
 
 An ESP32 that impersonates a SwitchBot Lock over Bluetooth LE. A genuine keypad
 links to it, and every PIN, fingerprint, NFC tag and face unlock becomes a
-Home Assistant event — or, optionally, gets relayed to a real SwitchBot Lock
-through the bridge. The keypad still thinks it is talking to a lock; you decide
-whether that lock is virtual, physical, or both.
+Home Assistant event. The keypad still thinks it is talking to a lock; the lock
+is virtual.
 
 [![ESPHome](https://img.shields.io/badge/ESPHome-external__component-1d97d4?logo=esphome&logoColor=white)](https://esphome.io/)
 [![ESP32](https://img.shields.io/badge/ESP32-ESP--IDF%20%2B%20NimBLE-e7352c?logo=espressif&logoColor=white)](https://www.espressif.com/)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-events%20%26%20triggers-03a9f4?logo=homeassistant&logoColor=white)](https://www.home-assistant.io/)
 [![Buy Me A Coffee](https://img.shields.io/badge/support-buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/pierluigizagaria)
-
-<img src="docs/pairing.gif" alt="Linking a SwitchBot Keypad through the on-device wizard" width="320">
-
-*The on-device setup wizard — no Python scripts, no BLE sniffing, no laptop.*
 
 </div>
 
@@ -27,27 +22,23 @@ whether that lock is virtual, physical, or both.
 
 - 🔓 **No SwitchBot Lock required** — repurpose a keypad as a standalone, fully
   local door/access controller.
-- 🔒 **Optional physical lock relay** — link a real SwitchBot Lock in the same
-  wizard and the bridge forwards supported lock/unlock commands using the
-  shared protocol key.
 - 📟 **Every SwitchBot keypad works** — Keypad, Keypad Touch, Keypad Vision and
   Vision Pro: that's the whole lineup. Touch and Vision are tested on real
   hardware; the other two speak the exact same protocols.
-- 📲 **On-device setup wizard** — the ESP32 serves a small web page: sign in to
-  your SwitchBot account, pick the keypad, optionally link the lock, done.
+- 🔑 **Links itself** — put the keypad's communication key in `secrets.yaml`
+  and the ESP32 links the keypad on first boot. No sign-in page, no password
+  on the device.
 - 👤 **Knows who unlocked** — every unlock carries the method (`pin` /
   `fingerprint` / `nfc` / `face` / `palm`) and the credential slot, so you can act per user.
 - 🔔 **Doorbell, no lock needed** — on Keypad Vision the doorbell button is
   enabled automatically during setup (the app normally hides it until a lock
   is bound) and each press fires its own Home Assistant event.
-- 🔋 **Battery monitoring** — keypad and linked-lock battery levels, exposed
-  as diagnostic sensors.
-- 🔐 **Key material stays off YAML** — the keypad session key is generated on
-  the ESP32; optional lock relay keys are fetched during setup and stored in
-  NVS, never in your YAML or git.
-- 🏠 **100% local after setup** — the cloud is contacted only by the wizard
-  while setup runs. Day-to-day operation is pure BLE + ESPHome, no cloud
-  round-trips.
+- 🔋 **Battery monitoring** — keypad battery level, exposed as a diagnostic sensor.
+- 🔐 **Session key stays off YAML** — the bridge's own session key is generated
+  on the ESP32 and stored in NVS. Only the keypad's communication key lives in
+  your (gitignored) `secrets.yaml`.
+- 🏠 **100% local** — no cloud calls at all. Day-to-day operation is pure BLE +
+  ESPHome.
 
 ## 🧠 How it works
 
@@ -60,7 +51,6 @@ The bridge plays that part end to end:
 sequenceDiagram
     participant K as 🔢 SwitchBot Keypad
     participant B as 📡 ESP32 Bridge
-    participant L as 🔒 SwitchBot Lock<br/>(optional)
     participant HA as 🏠 Home Assistant
 
     Note over B: advertises as a SwitchBot Lock<br/>(spoofed B0:E9:FE MAC)
@@ -68,32 +58,31 @@ sequenceDiagram
     B->>B: decrypt → method + credential slot
     B-->>K: encrypted lock-style ACK
     B->>HA: event: Unlock (fingerprint, slot 0)
-    opt Physical lock linked
-        B->>L: encrypted unlock command
-        L-->>B: encrypted lock reply
-    end
     HA->>HA: your automation runs 🎉
 ```
 
-**Setup** is the only step that touches the cloud. The keypad ships encrypted
-with a *communication key* that lives on SwitchBot's servers, not in the app, so
-the wizard signs in to your account, fetches that key over HTTPS, re-encrypts
-the pairing handshake, and injects a fresh AES-128 session key generated on the
-ESP32. If you link a physical lock, the wizard uses the lock communication key
-once, only in RAM, to install that same shared key into the lock, then verifies
-the shared-key slot. From that moment, keypad events and optional lock relay
-are local.
+**Setup** needs the keypad's *communication key*, which SwitchBot generates for
+your account (it is not in the app and cannot be read from the keypad). You
+supply it once, through `secrets.yaml`. On first boot the ESP32 uses it to
+re-encrypt the pairing handshake and injects a fresh AES-128 session key it
+generated itself. From that moment the keypad talks only to the bridge, locally.
 
 Curious about the details — MAC spoofing, NimBLE, key rotation? See
 [Under the hood](#-under-the-hood).
 
 ## 🚀 Quick start
 
-**You need:** an ESP32 and a SwitchBot Keypad already added to your SwitchBot
-account. To enable physical relay, add a SwitchBot Lock to the same account and
-keep it near the ESP32 during setup.
+**You need:** an ESP32, a SwitchBot Keypad, and the keypad's communication key.
 
-### 1. Create `secrets.yaml`
+### 1. Get the keypad's key
+
+The key is issued by SwitchBot for your account. The
+[`pySwitchbot`](https://github.com/sblibs/pySwitchbot) library has a working
+auth flow, and the `opensb` tool stores it as
+`~/.config/opensb/keypad.json` (`mac`, `key_id`, `encryption_key`). Treat it
+like the keypad's passcodes: it can read every code stored in the keypad.
+
+### 2. Create `secrets.yaml`
 
 Copy `secrets.example.yaml` to `secrets.yaml` and fill in your details:
 
@@ -101,50 +90,42 @@ Copy `secrets.example.yaml` to `secrets.yaml` and fill in your details:
 wifi_ssid: "your_network_name"
 wifi_password: "your_wifi_password"
 ota_password: "a_strong_ota_password"
+keypad_mac: "B0:E9:FE:AA:BB:CC"
+keypad_key_id: "e3"
+keypad_key: "00112233445566778899aabbccddeeff"
 ```
 
-### 2. Flash the ESP32
+`secrets.yaml` is gitignored. The key is compiled into your firmware image, so
+keep the build machine and the flashed device private.
+
+### 3. Flash the ESP32
 
 ```bash
 pip install esphome
 esphome run switchbot-keypad-bridge.yaml
 ```
 
-### 3. Link the keypad
+### 4. Link the keypad
 
-On first boot — with no keypad linked — the device opens its **setup wizard**
-automatically. Open it in a browser at `http://<device-ip>/` (the IP is in the
-boot log, or use Home Assistant's **Visit Device** link on the device page):
-
-1. Sign in with your SwitchBot account.
-2. Pick your keypad from the list.
-3. Wait for the wizard to finish.
-
-> The wizard recognises the keypad from its live BLE advertisement, so keep it
-> powered and within ~2 m of the ESP32 — out-of-range devices won't be listed.
-
-At this point the keypad's name appears on the **Keypad** sensor and key
-presses arrive in Home Assistant as `Lock` / `Unlock` / `Doorbell` events.
-
-### 4. Optional: link a physical lock
-
-After keypad linking, the wizard unlocks the **Lock** tab. Pick a supported
-SwitchBot Lock from the list and wait for the link job to verify the encrypted
-BLE key. When it succeeds, the **Lock** sensor shows the linked lock name and
-keypad protocol messages are forwarded to that physical lock by default.
-
-Standalone mode still works with no linked lock: the bridge acknowledges the
-keypad locally and keeps publishing Home Assistant events.
-
-> **Re-linking** — to switch to a different keypad or lock, press the **Reset**
-> button in Home Assistant. The device forgets the current keypad and lock,
-> rotates its session key, and re-opens the setup wizard right away — no reboot.
-
-To stream logs at any time:
+On first boot the bridge links the keypad automatically, a few seconds after
+start. Watch the log:
 
 ```bash
 esphome logs switchbot-keypad-bridge.yaml
 ```
+
+If linking fails (`Keypad link failed … retrying`), wake the keypad, keep it
+within ~2 m, and put it in pairing mode; the bridge retries every minute. When
+it succeeds the **Keypad** sensor shows the keypad's address and key presses
+arrive in Home Assistant as `Lock` / `Unlock` / `Doorbell` events.
+
+> **Re-linking** — press the **Reset** button in Home Assistant. The device
+> forgets the current keypad, rotates its session key and links the keypad
+> again from the secrets, with no reboot.
+
+> **Linking replaces the keypad's existing lock target.** A keypad bound to a
+> real SwitchBot Lock stops controlling it until you re-bind it in the
+> SwitchBot app.
 
 ## 👤 Knowing who unlocked the door
 
@@ -190,38 +171,10 @@ actions:
       message: Welcome home!
 ```
 
-## 🔒 Physical lock relay
-
-If you also own a SwitchBot Lock, the bridge can stay in the middle instead of
-being only a virtual lock. The setup wizard lists supported locks from the same
-SwitchBot account, checks that the selected lock is nearby, provisions the
-bridge's shared keypad/lock key into the lock, and verifies that shared slot
-before saving it.
-
-With a linked lock, side-effecting keypad command payloads are mirrored to the
-physical lock. Home Assistant events and the keypad response are local and
-immediate, so your automations keep seeing the same keypad actions while the
-lock relay runs in the background.
-
-The physical lock's encrypted reply is used only to log the relay outcome; it
-is not forwarded back to the keypad. If the BLE exchange fails, the keypad has
-already received its local lock-style response and the failure is reported in
-the ESPHome logs.
-
-```yaml
-switchbot_keypad_bridge:
-  linked_lock:
-    name: "Lock"
-```
-
-Supported lock families: Lock, Lock Lite, Lock Pro, Lock Pro Wi-Fi, Lock Ultra,
-Lock Vision and Lock Vision Pro. Keep the lock near the ESP32 during setup; the
-wizard only enables linking for locks it can see over BLE.
-
 ## 🔔 Doorbell (Keypad Vision)
 
 The official app hides the doorbell button until a SwitchBot Lock is bound to
-your account, so the bridge enables it automatically at the end of keypad setup.
+your account, so the bridge enables it automatically at the end of keypad linking.
 Each press fires the `on_doorbell` trigger and a `Doorbell` event:
 
 ```yaml
@@ -243,8 +196,7 @@ without pressing the keypad's Lock button. Configure this delay with
 `switchbot_keypad_bridge.rearm` when your actual lock or garage door closes.
 
 This action reports `LOCKED` on the keypad's **next state poll**. It does not
-operate a physical lock, emit a `Lock` event, or trigger `on_lock`, even with
-physical lock relay enabled. It is not a command to start a scan immediately.
+emit a `Lock` event, or trigger `on_lock`. It is not a command to start a scan immediately.
 
 ### Automatic rearm delay
 
@@ -320,20 +272,16 @@ including documentation and an external-lock automation example, followed by
 [#30 by dr-apple](https://github.com/pierluigizagaria/switchbot-keypad-bridge/pull/30).
 Both contributions informed this shared action and configurable timer.
 
-## 🔋 Battery sensors
+## 🔋 Battery sensor
 
-The keypad and linked physical lock broadcast their battery levels in BLE
-advertisements. Add either sensor and the bridge picks it up with a short
-shared background scan (every 15 minutes by default). If a lock advert does
-not include battery data, the value is left unchanged and retried at the next
-scan interval:
+The keypad broadcasts its battery level in its BLE advertisement. Add the sensor
+and the bridge picks it up with a short background scan (every 15 minutes by
+default):
 
 ```yaml
 switchbot_keypad_bridge:
   keypad_battery_level:
     name: "Keypad Battery"
-  lock_battery_level:
-    name: "Lock Battery"
   battery_scan_interval: 15min
 ```
 
@@ -341,14 +289,15 @@ switchbot_keypad_bridge:
 
 | Option | Type | Required | Description |
 |---|---|---|---|
+| `keypad_mac` | string | **yes** | The keypad's BLE address, e.g. `B0:E9:FE:AA:BB:CC` (use `!secret`). |
+| `keypad_key_id` | string | **yes** | One-byte key id of the keypad's communication key, in hex, e.g. `e8` (use `!secret`). |
+| `keypad_key` | string | **yes** | The keypad's 16-byte communication key as 32 hex characters (use `!secret`). |
 | `keypad_action` | event | no | Standard ESPHome `event` entity for keypad actions. Surfaces in HA as `event.<device>_action` with `Lock` / `Unlock` / `Doorbell` event types. |
-| `keypad` | text_sensor | no | Diagnostic text sensor whose state is the linked keypad name, or `Unlinked` when no keypad is linked. |
-| `linked_lock` | text_sensor | no | Diagnostic text sensor whose state is the linked physical lock name, or `Unlinked` when relay mode is inactive. |
+| `keypad` | text_sensor | no | Diagnostic text sensor whose state is the linked keypad's address, or `Unlinked` while linking has not succeeded. |
 | `keypad_battery_level` | sensor | no | Battery percentage of the linked keypad, read from its BLE advertisement (Diagnostic category). |
-| `lock_battery_level` | sensor | no | Battery percentage of the linked physical lock, read from its BLE advertisement (Diagnostic category). |
-| `battery_scan_interval` | time | no | How often the bridge refreshes keypad and lock battery sensors with the shared advertisement scan. Default `15min`. |
+| `battery_scan_interval` | time | no | How often the bridge refreshes the keypad battery sensor with a short advertisement scan. Default `15min`. |
 | `rearm_after` | time | no | Delay before rearming Keypad Vision's passive face/palm unlock after the latest accepted unlock. Default `20s`; `0s` disables the timer. Does not track actual door/lock state. |
-| `reset_button` | button | no | Button that forgets the linked keypad and lock, rotates the session key and re-opens the setup wizard (no reboot). |
+| `reset_button` | button | no | Button that forgets the linked keypad, rotates the session key and links the keypad again from the configured credentials (no reboot). |
 | `on_lock` | automation | no | Triggered on every `lock` command. |
 | `on_unlock` | automation | no | Triggered on every `unlock` command — parameters `(std::string method, int index)`. |
 | `on_doorbell` | automation | no | Triggered on every doorbell press (Keypad Vision). No parameters. |
@@ -359,7 +308,7 @@ as locked and cancels pending automatic rearm. No button entity is required.
 
 ## 🔬 Under the hood
 
-- **Model detection over BLE** — the wizard identifies the keypad model from
+- **Model detection over BLE** — linking identifies the keypad model from
   its live advertisement (pySwitchbot-style) and adapts the pairing protocol
   accordingly, so even a future model links fine as long as it speaks one of
   the two protocol families (*Original* or *Vision*).
@@ -372,14 +321,8 @@ as locked and cancels pending automatic rearm. No button entity is required.
   API that already ships with ESP-IDF. No extra Python or C++ dependencies —
   but it cannot coexist with ESPHome's own BLE stack (`esp32_ble`,
   `esp32_ble_tracker`, `esp32_improv`, …).
-- **Physical lock relay** — the wizard recognises supported SwitchBot Lock
-  models from the cloud device type, uses the lock communication key only as a
-  transient setup key to provision the shared keypad/lock key, then verifies
-  that shared slot. Each relayed command opens a short BLE connection and
-  disconnects again using the shared key.
-- **Key hygiene** — reset rotates the shared keypad/lock session key and clears
-  the linked lock record, so a previously linked keypad can no longer command
-  the bridge.
+- **Key hygiene** — reset rotates the bridge's session key, so a previously
+  linked keypad can no longer command the bridge.
 
 ## Security limits
 
@@ -394,8 +337,7 @@ protocol. Treat these limits as part of the threat model when using the bridge
 to control physical access.
 
 The bridge accepts only supported commands and unlock methods (PIN, NFC,
-fingerprint, face and palm). Unsupported frames are dropped and never relayed
-to a physical lock. For each IV, it remembers LOCK and every accepted
+fingerprint, face and palm). Unsupported frames are dropped. For each IV, it remembers LOCK and every accepted
 method/credential-byte pair until that IV is discarded, including across
 ordinary BLE reconnects. The history has fixed memory use and never evicts an
 earlier action. Changing ignored trailing bytes or the payload length cannot
@@ -417,41 +359,38 @@ sh tests/run_lock_session_tests.sh
 ## ❓ FAQ
 
 <details>
-<summary><b>Why do I have to sign in with my SwitchBot account?</b></summary>
+<summary><b>Where do I get the keypad's communication key?</b></summary>
 
-The keypad encrypts its pairing handshake with a *communication key* that is
-issued and stored by SwitchBot's servers — it is not in the app and cannot be
-read from the keypad itself. The wizard signs in from the ESP32, fetches that
-key over HTTPS, and uses it once to complete the keypad handshake. If you link
-a physical lock, the lock communication key is used once as a setup key to
-install the bridge's shared key into the lock. Relay uses that shared
-key/slot, not the lock's cloud communication key.
+SwitchBot generates it for your account; it is not in the app and cannot be read
+from the keypad itself. `pySwitchbot` has a working auth flow that returns it,
+and the `opensb` tool can store it as a JSON file with `mac`, `key_id` and
+`encryption_key`, which map directly to `keypad_mac`, `keypad_key_id` and
+`keypad_key`. Anyone with this key can read the passcodes stored in your keypad
+and re-link it, so keep `secrets.yaml` private.
 </details>
 
 <details>
-<summary><b>Is anything cloud-dependent after setup?</b></summary>
+<summary><b>Is anything cloud-dependent?</b></summary>
 
-No. Unlock events, the doorbell, keypad battery readings and linked-lock relay
-all run over local BLE, then over the native API between the ESP32 and Home
-Assistant. The cloud is only used by the setup wizard.
+No. The ESP32 never contacts SwitchBot. Linking, unlock events, the doorbell and
+battery readings all run over local BLE, then over the native API between the
+ESP32 and Home Assistant.
 </details>
 
 <details>
-<summary><b>Do I still need a SwitchBot Lock?</b></summary>
+<summary><b>Do I need a SwitchBot Lock?</b></summary>
 
-No. Standalone mode is still the default: the bridge acts as the lock, publishes
-Home Assistant events, and acknowledges the keypad locally. Linking a real lock
-is optional and only needed if you want the keypad to operate that physical
-lock directly.
+No. The bridge acts as the lock, publishes Home Assistant events and
+acknowledges the keypad locally. It does not control a real SwitchBot Lock.
 </details>
 
 <details>
-<summary><b>Which physical locks can be linked?</b></summary>
+<summary><b>The keypad doesn't link.</b></summary>
 
-The relay recognises the supported SwitchBot Lock families exposed by the cloud
-API: Lock, Lock Lite, Lock Pro, Lock Pro Wi-Fi, Lock Ultra, Lock Vision and Lock
-Vision Pro. The wizard only offers devices from your SwitchBot account that
-match those lock types.
+Check the log for the reason. The keypad has to be powered, awake and within
+~2 m of the ESP32, and `keypad_mac`, `keypad_key_id` and `keypad_key` must match
+the keypad in your SwitchBot account. If it is not found, wake it and put it in
+pairing mode; the bridge retries every minute.
 </details>
 
 <details>
@@ -460,14 +399,6 @@ match those lock types.
 Both. Home Assistant shows the Wi-Fi MAC; the boot log
 (`Ready. Advertising on …`) shows the BLE address, which the bridge spoofs
 into SwitchBot's `B0:E9:FE` OUI so the keypad will accept it.
-</details>
-
-<details>
-<summary><b>My keypad doesn't show up in the wizard.</b></summary>
-
-The wizard only lists devices it can *see* over BLE. Make sure the keypad is
-powered, within ~2 m of the ESP32, and added to the SwitchBot account you
-signed in with.
 </details>
 
 <details>
