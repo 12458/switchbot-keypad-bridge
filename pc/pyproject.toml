@@ -1,0 +1,31 @@
+[project]
+name = "skbridge"
+version = "0.1.0"
+description = "PC bridge: a Linux/BlueZ machine that impersonates a SwitchBot Lock for a SwitchBot Keypad"
+requires-python = ">=3.14"
+license = "MIT"
+dependencies = [
+    "cryptography>=42",
+    "dbus-fast>=2",
+    "opensb-core[ble]",
+]
+
+[project.scripts]
+skbridge = "skbridge.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skbridge"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.uv.sources]
+opensb-core = { path = "../../opensb/packages/opensb-core", editable = true }
