@@ -7,6 +7,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "aes_ctr.h"
+#include "hex_format.h"
 
 namespace esphome {
 namespace switchbot_keypad_bridge {
@@ -55,7 +56,7 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
   this->clear_transient_();
 
   ESP_LOGV(TAG, "RX WIRE %zu bytes: %s", frame.size(),
-           format_hex_pretty(reinterpret_cast<const uint8_t *>(frame.data()), frame.size()).c_str());
+           hex_pretty(reinterpret_cast<const uint8_t *>(frame.data()), frame.size()).c_str());
 
   if (this->is_iv_request_(frame)) {
     // The IV request advertises which key_id the keypad will use for the
@@ -143,7 +144,7 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
     return Action::NONE;  // error already logged
   }
 
-  ESP_LOGD(TAG, "RX %s", format_hex_pretty(plaintext, ct_len).c_str());
+  ESP_LOGD(TAG, "RX %s", hex_pretty(plaintext, ct_len).c_str());
 
   this->command_ = decode_lock_command(plaintext, ct_len);
 
@@ -307,7 +308,7 @@ void LockSession::ensure_pending_iv_() {
     std::memcpy(this->iv_response_.data() + IV_RESPONSE_HEADER,
                 this->pending_.iv.data(), AES_IV_SIZE);
     ESP_LOGV(TAG, "Reusing pending IV: %s",
-             format_hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
+             hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
     return;
   }
 
@@ -349,7 +350,7 @@ void LockSession::ensure_pending_iv_() {
   std::memcpy(this->iv_response_.data() + IV_RESPONSE_HEADER,
               this->pending_.iv.data(), AES_IV_SIZE);
   ESP_LOGV(TAG, "Pending IV: %s",
-           format_hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
+           hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
 }
 
 bool LockSession::is_replayed_action_(const CryptoContext &context,

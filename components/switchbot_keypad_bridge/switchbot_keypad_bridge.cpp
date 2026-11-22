@@ -12,6 +12,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "ble_utils.h"
+#include "hex_format.h"
 #include "keypad_advert.h"
 #include "mac_utils.h"
 
@@ -543,20 +544,20 @@ void SwitchbotKeypadBridge::handle_state_poll_(const FrameHeader &header) {
 void SwitchbotKeypadBridge::send_ack_(const FrameHeader &header) {
   const uint8_t ack[LockSession::HEADER_LEN] = {0x01, header.key_id, header.seq_a, header.seq_b};
   ESP_LOGV(TAG, "TX keypad ack %s",
-           format_hex_pretty(ack, sizeof(ack)).c_str());
+           hex_pretty(ack, sizeof(ack)).c_str());
   this->notify_(ack, sizeof(ack));
 }
 
 void SwitchbotKeypadBridge::send_encrypted_response_(const FrameHeader &header,
                                                     const uint8_t *plaintext, size_t length) {
   ESP_LOGV(TAG, "TX keypad plaintext %s",
-           format_hex_pretty(plaintext, length).c_str());
+           hex_pretty(plaintext, length).c_str());
   uint8_t packet[LockSession::MAX_PACKET];
   const size_t n = this->session_.encrypt_response(header, plaintext, length, packet);
   if (n == 0) {
     return;  // error already logged
   }
-  ESP_LOGV(TAG, "TX keypad %s", format_hex_pretty(packet, n).c_str());
+  ESP_LOGV(TAG, "TX keypad %s", hex_pretty(packet, n).c_str());
   this->notify_(packet, n);
 }
 
