@@ -752,6 +752,30 @@ void test_slot_change_invalidates_crypto_generations() {
          LockSession::Action::COMMAND);
 }
 
+void test_expected_slot_ignores_iv_requests_for_other_slots() {
+  LockSession session;
+  session.set_aes_key(TEST_KEY);
+  session.set_expected_slot(SLOT_VISION);
+
+  const auto iv = make_iv(0x40);
+  queue_iv(iv);
+  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
+  assert(response_iv(session) == iv);
+
+  // A request naming another slot is unauthenticated. It must neither answer
+  // with an IV nor tear down the keypad's live session.
+  assert(session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::NONE);
+  assert(session.process_frame(encrypted_frame(iv, STATE_POLL, SLOT_VISION)) ==
+         LockSession::Action::COMMAND);
+
+  // Without an expected slot the previous behaviour is unchanged.
+  LockSession open_session;
+  open_session.set_aes_key(TEST_KEY);
+  const auto touch_iv = make_iv(0x60);
+  queue_iv(touch_iv);
+  assert(open_session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::SEND_IV);
+}
+
 void test_full_reset_clears_retired_generation() {
   LockSession session;
   session.set_aes_key(TEST_KEY);
@@ -1040,6 +1064,7 @@ int main() {
   test_transport_reset_revokes_fast_unlock_handoff();
   test_continuous_fast_unlock_rotations_keep_one_predecessor();
   test_slot_change_invalidates_crypto_generations();
+  test_expected_slot_ignores_iv_requests_for_other_slots();
   test_full_reset_clears_retired_generation();
   test_seq_collision_is_resolved();
   test_iv_request_requires_complete_fixed_header();

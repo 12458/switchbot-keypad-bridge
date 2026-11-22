@@ -59,6 +59,13 @@ class LockSession {
   // Forget the learned token slot as well (pairing reset only).
   void forget_slot() { this->slot_id_ = 0x00; }
 
+  // Slot the paired keypad uses (0x88 Original/Touch, 0xC6 Vision), or 0 when
+  // not known yet. When set, IV requests naming any other slot are ignored
+  // instead of being treated as a session reset: that request is
+  // unauthenticated, so honouring it would let anyone in radio range drop the
+  // keypad's live IV.
+  void set_expected_slot(uint8_t slot) { this->expected_slot_ = slot; }
+
   // Validate, decrypt and decode one received frame. On COMMAND the decoded
   // result is available via header()/command() until the next call.
   Action process_frame(const std::string &frame);
@@ -101,6 +108,7 @@ class LockSession {
   // (Original/Touch=0x88, Vision/Vision Pro=0xC6, ...). 0x00 = not yet seen;
   // no encrypted frame is accepted until an IV handshake has set it.
   uint8_t slot_id_{0x00};
+  uint8_t expected_slot_{0x00};
 
   // An IV and its action history form one logical crypto generation. A new IV
   // remains pending until the keypad proves it switched by sending a frame

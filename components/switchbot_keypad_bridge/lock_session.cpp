@@ -63,6 +63,10 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
     // rest of the session (`57 00 00 00 0F 21 03 <key_id>`). Adapt to it —
     // Original/Touch uses 0x88, Vision/Vision Pro uses 0xC6.
     const uint8_t requested_slot = static_cast<uint8_t>(frame[7]);
+    if (this->expected_slot_ != 0x00 && requested_slot != this->expected_slot_) {
+      ESP_LOGW(TAG, "Ignoring IV request for unexpected slot 0x%02X", requested_slot);
+      return Action::NONE;
+    }
     if (requested_slot != this->slot_id_) {
       ESP_LOGI(TAG, "Token slot: 0x%02X", requested_slot);
       // Crypto contexts are not bound to the key_id byte carried outside the
