@@ -16,6 +16,7 @@ SVC = f"{APP}/service0"
 TX = f"{SVC}/char0"
 RX = f"{SVC}/char1"
 ADV = f"{APP}/adv0"
+AGENT = f"{APP}/agent0"
 
 
 class _Service(ServiceInterface):
@@ -112,6 +113,49 @@ class _Adv(ServiceInterface):
         log.info("advertisement released by BlueZ")
 
 
+class _Agent(ServiceInterface):
+    """Accepts "Just Works" pairing (capability NoInputNoOutput)."""
+
+    def __init__(self):
+        super().__init__("org.bluez.Agent1")
+
+    @method()
+    def Release(self):
+        pass
+
+    @method()
+    def RequestPinCode(self, device: "o") -> "s":
+        return "0000"
+
+    @method()
+    def DisplayPinCode(self, device: "o", pincode: "s"):
+        pass
+
+    @method()
+    def RequestPasskey(self, device: "o") -> "u":
+        return 0
+
+    @method()
+    def DisplayPasskey(self, device: "o", passkey: "u", entered: "q"):
+        pass
+
+    @method()
+    def RequestConfirmation(self, device: "o", passkey: "u"):
+        log.info("pairing confirmation accepted for %s", device)
+
+    @method()
+    def RequestAuthorization(self, device: "o"):
+        log.info("pairing authorization accepted for %s", device)
+
+    @method()
+    def AuthorizeService(self, device: "o", uuid: "s"):
+        pass
+
+    @method()
+    def Cancel(self):
+        pass
+
+
 class _ObjectManager(ServiceInterface):
     def __init__(self, tx: _Char, rx: _Char):
         super().__init__("org.freedesktop.DBus.ObjectManager")
@@ -133,12 +177,20 @@ class _ObjectManager(ServiceInterface):
 
 class Peripheral:
     def __init__(self, on_write: Callable[[bytes], None],
-                 on_connection: Callable[[bool], None], adapter: str = "hci0"):
+                 on_connection: Callable[[bool], None], adapter: str = "hci0",
+                 require_bonding: bool = False,
+                 on_paired: Callable[[bool], None] | None = None):
         self.adapter = f"/org/bluez/{adapter}"
         self.on_connection = on_connection
+        self.on_paired = on_paired
+        self.require_bonding = require_bonding
         self.bus: MessageBus | None = None
-        self.tx = _Char(GATT_TX, ["notify"])
-        self.rx = _Char(GATT_RX, ["write", "write-without-response"], on_write=on_write)
+        tx_flags, rx_flags = ["notify"], ["write", "write-without-response"]
+        if require_bonding:  # BlueZ refuses access until the link is encrypted
+            tx_flags.append("encrypt-notify")
+            rx_flags.append("encrypt-write")
+        self.tx = _Char(GATT_TX, tx_flags)
+        self.rx = _Char(GATT_RX, rx_flags, on_write=on_write)
 
     def notify(self, data: bytes) -> None:
         self.tx.push(data)
@@ -160,6 +212,20 @@ class Peripheral:
         bus.add_message_handler(self._on_signal)
 
         await self._set_adapter("Powered", Variant("b", True))
+        if self.require_bonding:
+            bus.export(AGENT, _Agent())
+            for member, sig, body in (
+                ("RegisterAgent", "os", [AGENT, "NoInputNoOutput"]),
+                ("RequestDefaultAgent", "o", [AGENT]),
+            ):
+                reply = await bus.call(Message(
+                    destination="org.bluez", path="/org/bluez",
+                    interface="org.bluez.AgentManager1", member=member,
+                    signature=sig, body=body))
+                if reply.message_type == MessageType.ERROR:
+                    raise RuntimeError(f"{member}: {reply.body}")
+            await self._set_adapter("Pairable", Variant("b", True))
+            log.info("bonding required: encrypted characteristics + Just Works agent")
         await self._call("org.bluez.GattManager1", "RegisterApplication", "oa{sv}", [APP, {}])
         await self._call("org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
                          "oa{sv}", [ADV, {}])
@@ -167,9 +233,12 @@ class Peripheral:
 
     def _on_signal(self, msg: Message) -> bool:
         if (msg.message_type == MessageType.SIGNAL and msg.member == "PropertiesChanged"
-                and msg.body and msg.body[0] == "org.bluez.Device1"
-                and "Connected" in msg.body[1]):
-            self.on_connection(bool(msg.body[1]["Connected"].value))
+                and msg.body and msg.body[0] == "org.bluez.Device1"):
+            changed = msg.body[1]
+            if "Connected" in changed:
+                self.on_connection(bool(changed["Connected"].value))
+            if "Paired" in changed and self.on_paired:
+                self.on_paired(bool(changed["Paired"].value))
         return False
 
     async def _call(self, iface, member, sig, body):
@@ -192,6 +261,11 @@ class Peripheral:
     async def stop(self) -> None:
         if self.bus:
             try:
+                if self.require_bonding:
+                    await self.bus.call(Message(
+                        destination="org.bluez", path="/org/bluez",
+                        interface="org.bluez.AgentManager1",
+                        member="UnregisterAgent", signature="o", body=[AGENT]))
                 await self._call("org.bluez.LEAdvertisingManager1",
                                  "UnregisterAdvertisement", "o", [ADV])
                 await self._call("org.bluez.GattManager1", "UnregisterApplication", "o", [APP])

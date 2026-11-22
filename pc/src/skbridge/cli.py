@@ -45,7 +45,11 @@ async def run(args) -> None:
         if up:
             session.reset_transport()
 
-    periph = Peripheral(on_write, on_connection, args.adapter)
+    def on_paired(up: bool) -> None:
+        print(f"[{ts()}] device {'paired (bonded)' if up else 'unpaired'}")
+
+    periph = Peripheral(on_write, on_connection, args.adapter,
+                        require_bonding=args.require_bonding, on_paired=on_paired)
     await periph.start()
     addr = await periph.address()
     if bytes.fromhex(addr.replace(":", ""))[:3] != SWITCHBOT_OUI:
@@ -53,7 +57,8 @@ async def run(args) -> None:
               "(Keypad Vision ignores such devices); see README")
     if addr.upper() != st["bridge_mac"].upper():
         print(f"warning: keypad was paired to {st['bridge_mac']} but adapter is {addr}; re-pair")
-    print(f"[{ts()}] bridge up at {addr}; waiting for keypad (ctrl-c to quit)")
+    mode = "bonding REQUIRED" if args.require_bonding else "no bonding"
+    print(f"[{ts()}] bridge up at {addr} ({mode}); waiting for keypad (ctrl-c to quit)")
     try:
         await asyncio.Event().wait()
     finally:
@@ -79,7 +84,9 @@ def main() -> None:
     pp = sub.add_parser("pair", help="link a keypad (put it in pairing mode first)")
     pp.add_argument("--key-file", default="~/.config/opensb/keypad.json")
     pp.add_argument("--bridge-mac", help="override the address written into the keypad")
-    sub.add_parser("run", help="emulate the lock and print keypad events")
+    rp = sub.add_parser("run", help="emulate the lock and print keypad events")
+    rp.add_argument("--require-bonding", action="store_true",
+                    help="experimental: require an encrypted/bonded BLE link")
     args = ap.parse_args()
     if hasattr(args, "key_file"):
         import os
