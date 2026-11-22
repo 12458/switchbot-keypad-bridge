@@ -1,5 +1,6 @@
 """BlueZ GATT server + advertisement posing as a SwitchBot Lock (dbus-fast)."""
 
+import asyncio
 import logging
 from collections.abc import Callable
 
@@ -179,14 +180,16 @@ class Peripheral:
     def __init__(self, on_write: Callable[[bytes], None],
                  on_connection: Callable[[bool], None], adapter: str = "hci0",
                  require_bonding: bool = False,
-                 on_paired: Callable[[bool], None] | None = None):
+                 on_paired: Callable[[bool], None] | None = None,
+                 initiate_pairing: bool = False):
         self.adapter = f"/org/bluez/{adapter}"
         self.on_connection = on_connection
         self.on_paired = on_paired
-        self.require_bonding = require_bonding
+        self.initiate_pairing = initiate_pairing
+        self.require_bonding = require_bonding or initiate_pairing
         self.bus: MessageBus | None = None
         tx_flags, rx_flags = ["notify"], ["write", "write-without-response"]
-        if require_bonding:  # BlueZ refuses access until the link is encrypted
+        if self.require_bonding:  # BlueZ refuses access until the link is encrypted
             tx_flags.append("encrypt-notify")
             rx_flags.append("encrypt-write")
         self.tx = _Char(GATT_TX, tx_flags)
@@ -236,10 +239,30 @@ class Peripheral:
                 and msg.body and msg.body[0] == "org.bluez.Device1"):
             changed = msg.body[1]
             if "Connected" in changed:
-                self.on_connection(bool(changed["Connected"].value))
+                up = bool(changed["Connected"].value)
+                self.on_connection(up)
+                if up and self.initiate_pairing:
+                    asyncio.ensure_future(self._pair(msg.path))
             if "Paired" in changed and self.on_paired:
                 self.on_paired(bool(changed["Paired"].value))
         return False
+
+    async def _pair(self, device_path: str) -> None:
+        """Ask BlueZ to pair. As the peripheral this makes the kernel send an SMP
+        Security Request, prompting the central to start pairing."""
+        await asyncio.sleep(0.3)
+        log.warning("requesting pairing with %s", device_path)
+        try:
+            reply = await asyncio.wait_for(self.bus.call(Message(
+                destination="org.bluez", path=device_path,
+                interface="org.bluez.Device1", member="Pair")), timeout=20)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Pair() did not complete: %r", err)
+            return
+        if reply.message_type == MessageType.ERROR:
+            log.warning("Pair() failed: %s %s", reply.error_name, reply.body)
+        else:
+            log.warning("Pair() succeeded")
 
     async def _call(self, iface, member, sig, body):
         reply = await self.bus.call(Message(

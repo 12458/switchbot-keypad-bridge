@@ -49,7 +49,8 @@ async def run(args) -> None:
         print(f"[{ts()}] device {'paired (bonded)' if up else 'unpaired'}")
 
     periph = Peripheral(on_write, on_connection, args.adapter,
-                        require_bonding=args.require_bonding, on_paired=on_paired)
+                        require_bonding=args.require_bonding, on_paired=on_paired,
+                        initiate_pairing=args.initiate_pairing)
     await periph.start()
     addr = await periph.address()
     if bytes.fromhex(addr.replace(":", ""))[:3] != SWITCHBOT_OUI:
@@ -57,7 +58,8 @@ async def run(args) -> None:
               "(Keypad Vision ignores such devices); see README")
     if addr.upper() != st["bridge_mac"].upper():
         print(f"warning: keypad was paired to {st['bridge_mac']} but adapter is {addr}; re-pair")
-    mode = "bonding REQUIRED" if args.require_bonding else "no bonding"
+    mode = ("bonding REQUIRED + we initiate pairing" if args.initiate_pairing
+            else "bonding REQUIRED" if args.require_bonding else "no bonding")
     print(f"[{ts()}] bridge up at {addr} ({mode}); waiting for keypad (ctrl-c to quit)")
     try:
         await asyncio.Event().wait()
@@ -87,6 +89,9 @@ def main() -> None:
     rp = sub.add_parser("run", help="emulate the lock and print keypad events")
     rp.add_argument("--require-bonding", action="store_true",
                     help="experimental: require an encrypted/bonded BLE link")
+    rp.add_argument("--initiate-pairing", action="store_true",
+                    help="experimental: after the keypad connects, ask it to pair "
+                         "(sends an SMP Security Request); implies --require-bonding")
     args = ap.parse_args()
     if hasattr(args, "key_file"):
         import os
