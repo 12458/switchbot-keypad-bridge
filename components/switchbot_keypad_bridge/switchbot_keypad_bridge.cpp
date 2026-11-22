@@ -62,11 +62,20 @@ class SwitchbotKeypadBridge::ServerCallbacks : public NimBLEServerCallbacks {
   explicit ServerCallbacks(SwitchbotKeypadBridge *parent) : parent_(parent) {}
 
   void onConnect(NimBLEServer *server, NimBLEConnInfo &info) override {
+    if (!this->parent_->admit_connection_(server, info)) {
+      return;  // refused and being disconnected; the keypad never sees an event
+    }
     this->parent_->push_connect_();
   }
 
   void onDisconnect(NimBLEServer *server, NimBLEConnInfo &info, int reason) override {
-    this->parent_->push_disconnect_();
+    if (this->parent_->is_admitted_(info)) {
+      this->parent_->release_connection_(info);
+      this->parent_->push_disconnect_();
+    } else {
+      // A refused connection ended; advertising stopped when it connected.
+      NimBLEDevice::startAdvertising();
+    }
   }
 
  private:
@@ -78,6 +87,9 @@ class SwitchbotKeypadBridge::RxCharCallbacks : public NimBLECharacteristicCallba
   explicit RxCharCallbacks(SwitchbotKeypadBridge *parent) : parent_(parent) {}
 
   void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &info) override {
+    if (!this->parent_->is_admitted_(info)) {
+      return;  // not the admitted connection
+    }
     const std::string value = characteristic->getValue();
     if (value.empty())
       return;
@@ -103,6 +115,54 @@ class SwitchbotKeypadBridge::BatteryScanCallbacks : public NimBLEScanCallbacks {
 // ---------------------------------------------------------------------------
 // Thread-safe event queueing
 // ---------------------------------------------------------------------------
+
+bool SwitchbotKeypadBridge::admit_connection_(NimBLEServer *server, const NimBLEConnInfo &info) {
+  // Only the paired keypad. A determined attacker can spoof an address, so
+  // this stops casual attempts only; the IV rules in LockSession do the rest.
+  const std::string peer = upper_mac(info.getIdAddress().toString());
+  const bool known_peer = peer == upper_mac(this->keypad_mac_);
+  uint16_t expected = NO_CONNECTION;
+  const bool free_slot =
+      this->admitted_conn_.compare_exchange_strong(expected, info.getConnHandle());
+  if (known_peer && free_slot) {
+    return true;
+  }
+  if (free_slot) {
+    this->admitted_conn_.store(NO_CONNECTION);  // we took it only to test it
+  }
+  ESP_LOGW(TAG, "Refusing connection from %s (%s)", peer.c_str(),
+           known_peer ? "another connection is active" : "not the paired keypad");
+  server->disconnect(info);
+  return false;
+}
+
+bool SwitchbotKeypadBridge::is_admitted_(const NimBLEConnInfo &info) const {
+  return this->admitted_conn_.load() == info.getConnHandle();
+}
+
+void SwitchbotKeypadBridge::release_connection_(const NimBLEConnInfo &info) {
+  uint16_t expected = info.getConnHandle();
+  this->admitted_conn_.compare_exchange_strong(expected, NO_CONNECTION);
+}
+
+void SwitchbotKeypadBridge::sync_expected_slot_(KeypadFamily family, bool known) {
+  if (!known) {
+    this->session_.set_expected_slot(0x00);
+    return;
+  }
+  this->session_.set_expected_slot(family == KeypadFamily::VISION ? 0xC6 : 0x88);
+}
+
+void SwitchbotKeypadBridge::update_iv_expiry_() {
+  if (!this->iv_expire_pending_ ||
+      static_cast<int32_t>(millis() - this->iv_expire_at_) < 0) {
+    return;
+  }
+  this->iv_expire_pending_ = false;
+  this->session_.reset();
+  ESP_LOGI(TAG, "Session IV discarded (%us after disconnect)",
+           static_cast<unsigned>(this->iv_expire_after_ms_ / 1000));
+}
 
 void SwitchbotKeypadBridge::push_connect_() {
   std::lock_guard<std::mutex> lk(this->rx_mutex_);
@@ -159,6 +219,8 @@ void SwitchbotKeypadBridge::setup() {
   if (!this->keypad_info_pref_.load(&this->keypad_info_)) {
     this->keypad_info_ = KeypadInfo{};
   }
+  this->sync_expected_slot_(static_cast<KeypadFamily>(this->keypad_info_.family),
+                            this->keypad_info_.valid != 0);
   this->battery_scan_callbacks_ = new BatteryScanCallbacks(this);
   this->next_battery_scan_at_ = millis() + BATTERY_SCAN_RETRY_MS;
 
@@ -179,6 +241,7 @@ void SwitchbotKeypadBridge::loop() {
   this->apply_pending_pairing_();
   this->maybe_start_pairing_();
   this->update_rearm_timer_();
+  this->update_iv_expiry_();
 
   // Drain the RX queue. Swapping the vector out keeps the critical section
   // free of allocation and copying, so the NimBLE task never waits on it.
@@ -191,10 +254,15 @@ void SwitchbotKeypadBridge::loop() {
   for (const auto &ev : pending) {
     if (ev.type == QueuedEvent::CONNECT) {
       ESP_LOGI(TAG, "Keypad connected");
+      this->iv_expire_pending_ = false;
       this->session_.reset_transport();
     } else if (ev.type == QueuedEvent::DISCONNECT) {
       ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
       this->session_.reset_transport();
+      if (this->iv_expire_after_ms_ != 0) {
+        this->iv_expire_pending_ = true;
+        this->iv_expire_at_ = millis() + this->iv_expire_after_ms_;
+      }
       NimBLEDevice::startAdvertising();
     } else if (ev.type == QueuedEvent::RX) {
       this->on_rx_frame_(ev.frame);
@@ -224,6 +292,7 @@ void SwitchbotKeypadBridge::apply_pending_pairing_() {
       info.valid = 1;
     }
     this->keypad_info_ = info;
+    this->sync_expected_slot_(this->pending_keypad_family_, info.valid != 0);
     this->keypad_state_.rearm();
     this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
 
@@ -328,6 +397,8 @@ void SwitchbotKeypadBridge::reset_pairing() {
   // and forget the learned token slot along with it.
   this->session_.reset();
   this->session_.forget_slot();
+  this->sync_expected_slot_(KeypadFamily::ORIGINAL, false);
+  this->iv_expire_pending_ = false;
   this->keypad_state_.rearm();
 
   // Link the keypad again with the rotated key.
@@ -749,6 +820,7 @@ void SwitchbotKeypadBridge::apply_pending_keypad_battery_() {
     std::memcpy(this->keypad_info_.mac, mac, sizeof(this->keypad_info_.mac));
     this->keypad_info_.family = family;
     this->keypad_info_.valid = 1;
+    this->sync_expected_slot_(static_cast<KeypadFamily>(family), true);
     this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
     ESP_LOGI(TAG, "Learned keypad MAC %02X:%02X:%02X:%02X:%02X:%02X from advertisement",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

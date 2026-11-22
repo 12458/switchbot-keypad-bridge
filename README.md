@@ -297,6 +297,7 @@ switchbot_keypad_bridge:
 | `keypad_battery_level` | sensor | no | Battery percentage of the linked keypad, read from its BLE advertisement (Diagnostic category). |
 | `battery_scan_interval` | time | no | How often the bridge refreshes the keypad battery sensor with a short advertisement scan. Default `15min`. |
 | `rearm_after` | time | no | Delay before rearming Keypad Vision's passive face/palm unlock after the latest accepted unlock. Default `20s`; `0s` disables the timer. Does not track actual door/lock state. |
+| `iv_expire_after` | time | no | How long the session IV stays valid after the keypad disconnects. Default `5s`; `0s` keeps it until the keypad asks for a new one (the old behaviour). The keypad requests a fresh IV on every connection, so a longer life only widens the window for replaying a sniffed frame. |
 | `reset_button` | button | no | Button that forgets the linked keypad, rotates the session key and links the keypad again from the configured credentials (no reboot). |
 | `on_lock` | automation | no | Triggered on every `lock` command. |
 | `on_unlock` | automation | no | Triggered on every `unlock` command — parameters `(std::string method, int index)`. |
@@ -348,6 +349,20 @@ dropped: the protocol provides no authenticated per-command counter to tell
 it apart from a replay. Adopting a new IV permits the action again. State polls
 and doorbell presses may repeat. Vision's one-action predecessor hand-off
 remains bounded by protocol events and is revoked at a transport boundary.
+
+To narrow what someone in radio range can do, the bridge also:
+
+- admits only the paired keypad's address, and only one connection at a time
+  (a determined attacker can spoof an address, so this stops casual attempts);
+- drops the session IV `iv_expire_after` (5 s) after the keypad disconnects, so a
+  sniffed frame cannot be bit-flipped and replayed long after the keypad is gone;
+- ignores IV requests that name a slot other than the paired keypad's, instead
+  of treating them as a session reset.
+
+A Keypad Vision refuses BLE pairing outright (it answers a security request with
+`Pairing not supported`), so the link cannot be encrypted at the Bluetooth layer.
+These measures reduce the window but do not make a forged unlock impossible: do
+not let an unlock event alone open anything important.
 
 Host-side regression tests cover the action history, altered payloads,
 unsupported commands and IV hand-off boundaries:

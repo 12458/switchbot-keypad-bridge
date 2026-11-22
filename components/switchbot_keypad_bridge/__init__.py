@@ -54,6 +54,7 @@ CONF_KEYPAD = "keypad"
 CONF_KEYPAD_BATTERY_LEVEL = "keypad_battery_level"
 CONF_BATTERY_SCAN_INTERVAL = "battery_scan_interval"
 CONF_REARM_AFTER = "rearm_after"
+CONF_IV_EXPIRE_AFTER = "iv_expire_after"
 CONF_RESET_BUTTON = "reset_button"
 CONF_ON_LOCK = "on_lock"
 CONF_ON_UNLOCK = "on_unlock"
@@ -138,6 +139,14 @@ CONFIG_SCHEMA = cv.Schema(
             cv.positive_time_period_milliseconds,
             cv.Range(max=TimePeriod(milliseconds=0x7FFFFFFF)),
         ),
+        # How long the session IV stays valid after the keypad disconnects.
+        # The keypad asks for a fresh IV on every connection, so a longer life
+        # only widens the window for replaying a sniffed frame. 0s keeps the IV
+        # until the next request (the previous behaviour).
+        cv.Optional(CONF_IV_EXPIRE_AFTER, default="5s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(max=TimePeriod(milliseconds=0x7FFFFFFF)),
+        ),
         cv.Optional(CONF_RESET_BUTTON): button.button_schema(
             ResetButton,
             entity_category=ENTITY_CATEGORY_CONFIG,
@@ -207,6 +216,7 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_rearm_after(config[CONF_REARM_AFTER].total_milliseconds))
+    cg.add(var.set_iv_expire_after(config[CONF_IV_EXPIRE_AFTER].total_milliseconds))
     cg.add(var.set_keypad_mac(config[CONF_KEYPAD_MAC]))
     cg.add(var.set_keypad_key_id(config[CONF_KEYPAD_KEY_ID]))
     cg.add(var.set_keypad_key(cg.ArrayInitializer(*list(config[CONF_KEYPAD_KEY]))))

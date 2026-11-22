@@ -42,6 +42,24 @@ class RearmConfigurationTest(unittest.TestCase):
                     bridge.CONFIG_SCHEMA({**KEYPAD, "rearm_after": value})
 
 
+class IvExpiryConfigurationTest(unittest.TestCase):
+    def test_defaults_to_five_seconds(self):
+        config = bridge.CONFIG_SCHEMA(dict(KEYPAD))
+        self.assertEqual(config["iv_expire_after"].total_milliseconds, 5000)
+
+    def test_custom_and_disabled(self):
+        for value, expected in [("10s", 10000), ("0s", 0)]:
+            with self.subTest(value=value):
+                config = bridge.CONFIG_SCHEMA({**KEYPAD, "iv_expire_after": value})
+                self.assertEqual(config["iv_expire_after"].total_milliseconds, expected)
+
+    def test_invalid_values_are_rejected(self):
+        for value in ["-1s", "30d", "soon"]:
+            with self.subTest(value=value):
+                with self.assertRaises(cv.Invalid):
+                    bridge.CONFIG_SCHEMA({**KEYPAD, "iv_expire_after": value})
+
+
 class KeypadCredentialsTest(unittest.TestCase):
     def test_credentials_are_normalised(self):
         config = bridge.CONFIG_SCHEMA(dict(KEYPAD))

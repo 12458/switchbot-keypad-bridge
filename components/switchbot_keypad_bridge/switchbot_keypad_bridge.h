@@ -70,6 +70,9 @@ class SwitchbotKeypadBridge : public Component {
   void set_keypad_key(const std::array<uint8_t, 16> &key) { this->keypad_key_ = key; }
   void set_battery_scan_interval(uint32_t ms) { this->battery_scan_interval_ms_ = ms; }
   void set_rearm_after(uint32_t ms) { this->keypad_state_.set_rearm_after(ms); }
+  // How long the session IV stays valid after the keypad disconnects. 0 keeps
+  // it until the keypad asks for the next one (the previous behaviour).
+  void set_iv_expire_after(uint32_t ms) { this->iv_expire_after_ms_ = ms; }
 
   // Report LOCKED on the next keypad poll, without publishing a Lock event. Safe to call from local ESPHome automations.
   void rearm();
@@ -171,6 +174,24 @@ class SwitchbotKeypadBridge : public Component {
 
   NimBLEServer *server_{nullptr};
   NimBLECharacteristic *tx_characteristic_{nullptr};
+
+  // ----- Who may talk to the emulated lock -----------------------------------
+  // Only the paired keypad's address is admitted, and only one connection at a
+  // time. Written and read from the NimBLE host task, hence atomic.
+  static constexpr uint16_t NO_CONNECTION = 0xFFFF;
+  std::atomic<uint16_t> admitted_conn_{NO_CONNECTION};
+  bool admit_connection_(NimBLEServer *server, const NimBLEConnInfo &info);
+  bool is_admitted_(const NimBLEConnInfo &info) const;
+  void release_connection_(const NimBLEConnInfo &info);
+
+  // After the keypad disconnects its IV is dropped once this much time has
+  // passed with no reconnect: the keypad asks for a fresh IV on every
+  // connection, so an IV that outlives its connection only helps an attacker.
+  uint32_t iv_expire_after_ms_{5000};
+  bool iv_expire_pending_{false};
+  uint32_t iv_expire_at_{0};
+  void update_iv_expiry_();
+  void sync_expected_slot_(KeypadFamily family, bool known);
 
   // ----- Thread-safe event queueing from NimBLE callbacks --------------------
 
