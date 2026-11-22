@@ -48,12 +48,8 @@ switchbot_keypad_bridge:
     name: Action
   keypad:
     name: Keypad
-  linked_lock:
-    name: Lock
   keypad_battery_level:
     name: Keypad battery
-  lock_battery_level:
-    name: Lock battery
   reset_button:
     name: Reset
 

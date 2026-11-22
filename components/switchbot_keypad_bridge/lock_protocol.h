@@ -36,7 +36,7 @@ int unlock_method_index(UnlockMethod method);
 
 // The command a decrypted keypad frame represents. UNKNOWN means the bytes
 // matched no supported frame or used an unknown credential method. Such
-// frames must not trigger automations or be relayed to a physical lock.
+// frames must not trigger automations.
 enum class CommandType : uint8_t {
   UNKNOWN,
   LOCK,

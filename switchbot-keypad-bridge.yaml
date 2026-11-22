@@ -46,15 +46,10 @@ switchbot_keypad_bridge:
   keypad:
     name: "Keypad"
 
-  linked_lock:
-    name: "Lock"
-
-  # Keypad and linked lock battery are read from BLE advertisements by the
-  # shared background scan below.
+  # The keypad battery is read from its BLE advertisement by a short
+  # background scan.
   keypad_battery_level:
     name: "Keypad battery"
-  lock_battery_level:
-    name: "Lock battery"
   # battery_scan_interval: 15min
 
   reset_button:

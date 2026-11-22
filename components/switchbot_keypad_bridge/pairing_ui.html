@@ -218,55 +218,6 @@
   }
   .page-header .subtitle { color: var(--sb-cc2); font-size: 14px; margin: 0; }
 
-  /* -- Setup tabs -- */
-  .device-tabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding: 4px;
-    margin-bottom: var(--sp-lg);
-    border: 1px solid var(--sb-divider);
-    border-radius: var(--radius-input);
-    background: rgba(0,0,0,0.035);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .device-tabs { background: rgba(255,255,255,0.045); }
-  }
-  :root[data-theme="dark"] .device-tabs { background: rgba(255,255,255,0.045); }
-  .device-tab {
-    border: 0;
-    border-radius: 10px;
-    background: transparent;
-    color: var(--sb-cc2);
-    padding: 10px 12px;
-    font: inherit;
-    font-size: 14px;
-    font-weight: 650;
-    cursor: pointer;
-    transition: background 150ms, color 150ms, box-shadow 150ms;
-    -webkit-tap-highlight-color: transparent;
-  }
-  .device-tab.active {
-    background: var(--sb-card-bg);
-    color: var(--sb-primary-text);
-    box-shadow: 0 1px 4px rgba(0,0,0,0.08);
-  }
-  .device-tab[aria-disabled="true"] {
-    color: var(--sb-support);
-    cursor: not-allowed;
-    opacity: 0.58;
-  }
-  .tab-note {
-    margin: calc(-1 * var(--sp-sm)) 0 var(--sp-lg);
-    background: var(--sb-blue-tip-bg);
-    color: var(--sb-cc2);
-    border: 1px solid rgba(68,126,239,0.18);
-    border-radius: var(--radius-input);
-    padding: 11px 13px;
-    font-size: 13px;
-    line-height: 1.45;
-  }
-
   /* ── Keypad cards ── */
   .keypads-list {
     display: flex; flex-direction: column; gap: var(--sp-sm);
@@ -550,11 +501,9 @@
   <span>
     <button onclick="showScreen('login')" class="active">Login</button>
     <button onclick="showScreen('keypads')">Keypad list</button>
-    <button onclick="showScreen('locks'); previewLocks()">Lock list</button>
     <button onclick="showScreen('progress'); previewProgress()">Linking (Progress)</button>
-    <button onclick="progressKind='keypad'; showScreen('progress'); showResultSuccess()">Success</button>
-    <button onclick="progressKind='lock'; showScreen('progress'); showResultSuccess()">Lock success</button>
-    <button onclick="progressKind='keypad'; showScreen('progress'); showResultError('Simulated error message.')">Error</button>
+    <button onclick="showScreen('progress'); showResultSuccess()">Success</button>
+    <button onclick="showScreen('progress'); showResultError('Simulated error message.')">Error</button>
     <button onclick="toggleTheme()" id="theme-toggle" style="margin-left:8px;">🌙 Dark</button>
   </span>
 </div>
@@ -565,14 +514,6 @@
 </header>
 
 <main class="container">
-
-  <nav id="setup-tabs" class="device-tabs hidden" aria-label="Setup sections">
-    <button id="tab-keypads" class="device-tab active" type="button">Keypad</button>
-    <button id="tab-locks" class="device-tab" type="button" aria-disabled="true">Lock</button>
-  </nav>
-  <div id="lock-tab-note" class="tab-note hidden">
-    Link a keypad first. The Lock tab unlocks after the bridge has a shared key to relay.
-  </div>
 
   <!-- ─── Login ─── -->
   <section id="screen-login" class="screen">
@@ -672,20 +613,6 @@
     <button id="rescan-btn" class="btn btn-secondary">↻ Rescan</button>
   </section>
 
-  <!-- ─── Lock list ─── -->
-  <section id="screen-locks" class="screen hidden">
-    <div class="page-header">
-      <h2>Your lock</h2>
-      <p class="subtitle">Select the physical lock to relay keypad commands to.</p>
-    </div>
-
-    <div class="keypads-list" id="locks-list">
-      <div class="empty-state">Sign in to load locks.</div>
-    </div>
-
-    <button id="rescan-locks-btn" class="btn btn-secondary">↻ Rescan</button>
-  </section>
-
   <!-- ─── Pairing progress ─── -->
   <section id="screen-progress" class="screen hidden">
     <div class="progress-header">
@@ -700,7 +627,7 @@
     <div class="card" id="progress-card-content">
       <!-- These static steps exist only for the file:// design preview. At
            runtime beginProgress() empties the stepper and fillStepper() fills
-           it from the `labels` array in the /api/pair or /api/lock/link
+           it from the `labels` array in the /api/pair
            response — the firmware's step list is the single source of truth;
            nothing here is shown on-device. -->
       <ul class="stepper" id="progress-stepper">
@@ -726,8 +653,8 @@
           <h2 id="result-success-title">Linked!</h2>
           <p class="desc" id="result-success-desc">Your keypad is connected to this bridge.</p>
           <div class="next-step">
-            <strong id="result-next-title">Next: link the physical lock</strong>
-            <span id="result-next-body">Open the Lock tab above to connect the real lock and relay keypad commands.</span>
+            <strong id="result-next-title">Setup complete</strong>
+            <span id="result-next-body">You can close this page — the setup server shuts down automatically after a few minutes of inactivity.</span>
           </div>
         </div>
       </div>
@@ -780,54 +707,15 @@
 
   let currentScreen = 'login';
   let keypadPaired = false;
-  let lockLinked = false;
-  /* Which job the progress screen is showing ('keypad' | 'lock') — selects
-     the result copy and which tab lights up while the job runs. */
-  let progressKind = 'keypad';
-  /* True while a pair/link job is in flight. Locks tab navigation: kicking
-     off a BLE rescan mid-handshake would disturb the running job's radio
-     work, and there is nothing useful to do elsewhere until it finishes. */
+  /* True while the pairing job is in flight. Kicking off a BLE rescan
+     mid-handshake would disturb the running job's radio work. */
   let jobActive = false;
 
   function setKeypadPaired(value) {
     keypadPaired = !!value;
-    updateSetupTabs(currentScreen);
   }
 
-  function setLockLinked(value) {
-    lockLinked = !!value;
-    updateSetupTabs(currentScreen);
-  }
-
-  function updateSetupTabs(name) {
-    const tabs = document.getElementById('setup-tabs');
-    const note = document.getElementById('lock-tab-note');
-    const showTabs = name === 'keypads' || name === 'locks' || name === 'progress';
-    tabs.classList.toggle('hidden', !showTabs);
-
-    const keypadTab = document.getElementById('tab-keypads');
-    const lockTab = document.getElementById('tab-locks');
-    const lockActive = name === 'locks' ||
-      (name === 'progress' && progressKind === 'lock');
-    keypadTab.classList.toggle('active', !lockActive);
-    lockTab.classList.toggle('active', lockActive);
-    lockTab.setAttribute('aria-disabled', keypadPaired ? 'false' : 'true');
-
-    const showNote = showTabs && !keypadPaired && name !== 'progress';
-    note.classList.toggle('hidden', !showNote);
-  }
-
-  function showLockGate() {
-    const list = document.getElementById('locks-list');
-    if (list) {
-      list.innerHTML = '<div class="empty-state">Link a keypad first. The lock relay needs the keypad shared key.</div>';
-    }
-    const rescan = document.getElementById('rescan-locks-btn');
-    if (rescan) rescan.disabled = true;
-  }
-
-  /* "Already done" states: pairing and linking are one-shot — redoing either
-     goes through the bridge's Reset button, which also rotates the shared
+  /* "Already done" state: pairing is one-shot — redoing it goes through the bridge's Reset button, which also rotates the shared
      key. The server enforces the same rule with a 409, this is just the
      friendly face of it. */
   const RESET_HINT = 'Press the bridge’s Reset button (in Home Assistant) to start over.';
@@ -839,18 +727,6 @@
     document.getElementById('rescan-btn').disabled = true;
   }
 
-  function showLockDone() {
-    document.getElementById('locks-list').innerHTML =
-      '<div class="empty-state">A lock is already linked to this bridge.<br>' +
-      RESET_HINT + '</div>';
-    document.getElementById('rescan-locks-btn').disabled = true;
-  }
-
-  function unlockLockControls() {
-    const rescan = document.getElementById('rescan-locks-btn');
-    if (rescan) rescan.disabled = false;
-  }
-
   /* Preview-only screen switcher. The real firmware will use the
      submit handlers / API calls below. */
   function showScreen(name) {
@@ -858,11 +734,6 @@
     document.querySelectorAll('.screen').forEach(s => s.classList.add('hidden'));
     const el = document.getElementById('screen-' + name);
     if (el) el.classList.remove('hidden');
-    updateSetupTabs(name);
-    if (name === 'locks') {
-      if (!keypadPaired) showLockGate();
-      else if (lockLinked) showLockDone();
-    }
     document.querySelectorAll('.preview-nav button').forEach(b => b.classList.remove('active'));
     const btn = [...document.querySelectorAll('.preview-nav button')]
       .find(b => b.textContent.trim().toLowerCase().includes(name.replace('result-', '').replace(/-/g, ' ')));
@@ -873,7 +744,6 @@
      look. Without this the Progress button would still show whichever result
      (Success / Error) was opened last, since those swap the stepper out. */
   function previewProgress() {
-    progressKind = 'keypad';
     document.getElementById('progress-result-success').classList.add('hidden');
     document.getElementById('progress-result-error').classList.add('hidden');
     document.getElementById('progress-stepper').classList.remove('hidden');
@@ -887,21 +757,6 @@
     const bar = document.getElementById('progress-bar');
     bar.style.background = 'var(--sb-theme)';
     bar.style.width = Math.round((3 / steps.length) * 100) + '%';
-  }
-
-  function previewLocks() {
-    setKeypadPaired(true);
-    unlockLockControls();
-    const list = document.getElementById('locks-list');
-    if (!list || location.protocol !== 'file:') return;
-    list.innerHTML = '';
-    list.appendChild(renderLockCard({
-      name: 'Front Door Lock',
-      mac: 'B0:E9:FE:11:22:33',
-      model: 'lock_pro',
-      online: true,
-      rssi: -45,
-    }));
   }
 
   /* ── REST helpers ───────────────────────────────────────────────────── */
@@ -938,23 +793,6 @@
 
   /* ── Login ───────────────────────────────────────────────────────────── */
 
-  document.getElementById('tab-keypads').addEventListener('click', () => {
-    if (jobActive) return;
-    showScreen('keypads');
-    loadKeypads();
-  });
-
-  document.getElementById('tab-locks').addEventListener('click', () => {
-    if (jobActive) return;
-    if (!keypadPaired) {
-      showScreen('keypads');
-      return;
-    }
-    unlockLockControls();
-    showScreen('locks');
-    loadLocks();
-  });
-
   document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -969,16 +807,9 @@
         password: fd.get('password'),
       });
       setKeypadPaired(!!login.keypad_paired);
-      setLockLinked(!!login.lock_linked);
-      // Land on the first incomplete step; with everything done the Keypad
-      // tab shows its completed state.
-      if (keypadPaired && !lockLinked) {
-        showScreen('locks');
-        loadLocks();
-      } else {
-        showScreen('keypads');
-        loadKeypads();
-      }
+      // With a keypad already linked the list shows its completed state.
+      showScreen('keypads');
+      loadKeypads();
     } catch (err) {
       const text = document.getElementById('login-error-text');
       if (text) text.textContent = err.message;
@@ -992,14 +823,6 @@
   /* ── Keypad list ─────────────────────────────────────────────────────── */
 
   function deviceIcon(kind) {
-    if (kind === 'lock') {
-      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
-        'stroke-linecap="round" stroke-linejoin="round">' +
-        '<rect x="5" y="10" width="14" height="10" rx="2"/>' +
-        '<path d="M8 10V7a4 4 0 0 1 8 0v3"/>' +
-        '<path d="M12 14v2"/>' +
-      '</svg>';
-    }
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
       'stroke-linecap="round" stroke-linejoin="round">' +
       '<rect x="4" y="3" width="16" height="18" rx="2.5"/>' +
@@ -1033,32 +856,6 @@
       },
       payload(device) {
         return { mac: device.mac, family: device.family };
-      },
-    },
-    lock: {
-      listId: 'locks-list',
-      rescanId: 'rescan-locks-btn',
-      listPath: '/api/locks',
-      startPath: '/api/lock/link',
-      statusPath: '/api/lock/link/status',
-      action: 'Link',
-      loading: 'Searching for locks nearby...',
-      empty: 'No supported locks found in your SwitchBot account.',
-      hint: 'Linking takes about 10 seconds.',
-      beforeLoad() {
-        if (!keypadPaired) {
-          showLockGate();
-          return false;
-        }
-        if (lockLinked) {
-          showLockDone();
-          return false;
-        }
-        unlockLockControls();
-        return true;
-      },
-      payload(device) {
-        return { mac: device.mac };
       },
     },
   };
@@ -1141,22 +938,11 @@
 
   document.getElementById('rescan-btn').addEventListener('click', loadKeypads);
 
-  async function loadLocks() {
-    return loadDeviceList('lock');
-  }
-
-  function renderLockCard(lock) {
-    return renderDeviceCard('lock', lock);
-  }
-
-  document.getElementById('rescan-locks-btn').addEventListener('click', loadLocks);
-
-  /* ── Background jobs (keypad linking & lock linking) ─────────────────── */
+  /* ── Background job (keypad linking) ─────────────────── */
 
   /* Reset the shared progress screen for a new job: header, bar, and a
      loading stepper until the firmware returns its step labels. */
   function beginProgress(kind, name, mac, hint) {
-    progressKind = kind;
     jobActive = true;
     const stepper = document.getElementById('progress-stepper');
     stepper.classList.add('loading');
@@ -1190,10 +976,6 @@
 
   async function startPair(kp) {
     return startDeviceJob('keypad', kp);
-  }
-
-  async function startLinkLock(lock) {
-    return startDeviceJob('lock', lock);
   }
 
   async function pollJob(statusPath, jobId) {
@@ -1236,36 +1018,22 @@
     el.classList.remove('hidden');
   }
 
-  /* Per-job copy for the shared result screens — keypad linking and lock
-     linking render into the same success/error heroes. */
+  /* Copy for the result screens. */
   const RESULT_COPY = {
-    keypad: {
-      successTitle: 'Linked!',
-      successDesc: 'Your keypad is connected to this bridge.',
-      nextTitle: 'Next: link the physical lock',
-      nextBody: 'Open the Lock tab above to connect the real lock and relay keypad commands.',
-      successHint: 'Open the Lock tab above to link the physical lock.',
-      errorTitle: 'Linking failed',
-      errorDesc: 'Could not complete the BLE handshake.',
-      retry: () => { showScreen('keypads'); loadKeypads(); },
-    },
-    lock: {
-      successTitle: 'Linked!',
-      successDesc: 'Your lock now takes its keypad commands through this bridge.',
-      nextTitle: 'Setup complete',
-      nextBody: 'You can close this page — the setup server shuts down automatically after a few minutes of inactivity.',
-      successHint: null,
-      errorTitle: 'Linking failed',
-      errorDesc: 'Could not verify the lock over BLE.',
-      retry: () => { showScreen('locks'); loadLocks(); },
-    },
+    successTitle: 'Linked!',
+    successDesc: 'Your keypad is connected to this bridge.',
+    nextTitle: 'Setup complete',
+    nextBody: 'You can close this page — the setup server shuts down automatically after a few minutes of inactivity.',
+    successHint: null,
+    errorTitle: 'Linking failed',
+    errorDesc: 'Could not complete the BLE handshake.',
+    retry: () => { showScreen('keypads'); loadKeypads(); },
   };
 
   function showResultSuccess() {
     jobActive = false;
-    const copy = RESULT_COPY[progressKind];
-    if (progressKind === 'lock') setLockLinked(true);
-    else setKeypadPaired(true);
+    const copy = RESULT_COPY;
+    setKeypadPaired(true);
     document.getElementById('result-success-title').textContent = copy.successTitle;
     document.getElementById('result-success-desc').textContent = copy.successDesc;
     document.getElementById('result-next-title').textContent = copy.nextTitle;
@@ -1280,7 +1048,7 @@
 
   function showResultError(msg) {
     jobActive = false;
-    const copy = RESULT_COPY[progressKind];
+    const copy = RESULT_COPY;
     document.getElementById('result-error-title').textContent = copy.errorTitle;
     document.getElementById('result-error-desc').textContent = copy.errorDesc;
     document.getElementById('progress-stepper').classList.add('hidden');
@@ -1295,7 +1063,7 @@
   }
 
   function retryFromError() {
-    RESULT_COPY[progressKind].retry();
+    RESULT_COPY.retry();
   }
 </script>
 </body>

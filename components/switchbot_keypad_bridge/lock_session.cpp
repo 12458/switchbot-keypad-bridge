@@ -51,7 +51,7 @@ void LockSession::clear_transient_() {
 
 LockSession::Action LockSession::process_frame(const std::string &frame) {
   // Never expose stale decoded bytes or a stale response IV after a dropped
-  // frame. The bridge may relay plaintext asynchronously after COMMAND.
+  // frame. The bridge reads the plaintext after COMMAND.
   this->clear_transient_();
 
   ESP_LOGV(TAG, "RX WIRE %zu bytes: %s", frame.size(),

@@ -68,9 +68,6 @@ bool PairingUi::start(uint16_t port) {
   reg("/api/keypads",       HTTP_GET,  PairingUi::handle_keypads_);
   reg("/api/pair",          HTTP_POST, PairingUi::handle_pair_);
   reg("/api/pair/status",   HTTP_GET,  PairingUi::handle_pair_status_);
-  reg("/api/locks",            HTTP_GET,  PairingUi::handle_locks_);
-  reg("/api/lock/link",        HTTP_POST, PairingUi::handle_lock_link_);
-  reg("/api/lock/link/status", HTTP_GET,  PairingUi::handle_lock_link_status_);
 
   ESP_LOGI(TAG, "Setup UI listening on http://<device>:%u/", port);
   return true;
@@ -94,8 +91,7 @@ bool PairingUi::stop_if_idle(uint32_t now_ms, uint32_t timeout_ms) {
   }
   // Never pull the server out from under a running BLE job: the browser may
   // be gone, but the job's completion still has to be observed (poll_jobs).
-  if (this->pairer_.state() == KeypadPairer::State::RUNNING ||
-      this->linker_.state() == LockLinker::State::RUNNING) {
+  if (this->pairer_.state() == KeypadPairer::State::RUNNING) {
     return false;
   }
   this->stop();
@@ -109,18 +105,12 @@ void PairingUi::poll_jobs() {
   std::string pairing_job_id;
   std::string pairing_keypad_name;
   bool pairing_armed = false;
-  std::string link_job_id;
-  bool link_armed = false;
   {
     std::lock_guard<std::mutex> lk(this->jobs_mu_);
     pairing_armed = !this->success_notified_ && !this->pairing_job_id_.empty();
     if (pairing_armed) {
       pairing_job_id = this->pairing_job_id_;
       pairing_keypad_name = this->pairing_keypad_name_;
-    }
-    link_armed = !this->link_notified_ && !this->link_job_id_.empty();
-    if (link_armed) {
-      link_job_id = this->link_job_id_;
     }
   }
 
@@ -144,23 +134,6 @@ void PairingUi::poll_jobs() {
     }
   }
 
-  if (link_armed && this->linker_.state() == LockLinker::State::SUCCESS) {
-    const LockLinker::Status st = this->linker_.status();
-    if (st.job_id == link_job_id) {
-      bool notify = false;
-      {
-        std::lock_guard<std::mutex> lk(this->jobs_mu_);
-        if (!this->link_notified_ && this->link_job_id_ == st.job_id) {
-          this->link_notified_ = true;
-          this->lock_linked_.store(true);
-          notify = true;
-        }
-      }
-      if (notify && this->on_lock_linked_cb_) {
-        this->on_lock_linked_cb_(st.name, st.mac, st.model, st.slot_id);
-      }
-    }
-  }
 }
 
 void PairingUi::touch_activity_() {
@@ -342,7 +315,6 @@ esp_err_t PairingUi::handle_login_(httpd_req_t *req) {
   cJSON *resp = cJSON_CreateObject();
   cJSON_AddStringToObject(resp, "region", self->cloud_.region().c_str());
   cJSON_AddBoolToObject(resp, "keypad_paired", self->keypad_paired_.load());
-  cJSON_AddBoolToObject(resp, "lock_linked", self->lock_linked_.load());
   return reply_json_(req, json_take(resp).c_str());
 }
 
@@ -409,125 +381,6 @@ esp_err_t PairingUi::handle_keypads_(httpd_req_t *req) {
            shown, static_cast<unsigned>(devices.size()),
            static_cast<unsigned>(nearby.size()));
   return reply_json_(req, json_take(arr, "[]").c_str());
-}
-
-esp_err_t PairingUi::handle_locks_(httpd_req_t *req) {
-  auto *self = static_cast<PairingUi *>(req->user_ctx);
-  self->touch_activity_();
-  if (!self->cloud_.is_logged_in()) {
-    return reply_error_(req, "401 Unauthorized", "Sign in first.");
-  }
-  if (!self->keypad_paired_.load()) {
-    return reply_error_(req, "409 Conflict", "Link a keypad before linking a lock.");
-  }
-
-  std::vector<CloudClient::AccountDevice> devices;
-  std::string err;
-  if (!self->cloud_.list_devices(devices, err)) {
-    ESP_LOGW(TAG, "list_devices failed: %s", err.c_str());
-    return reply_error_(req, "502 Bad Gateway", err);
-  }
-
-  const std::map<std::string, NearbyDevice> nearby = scan_nearby(8000);
-  cJSON *arr = cJSON_CreateArray();
-  unsigned shown = 0;
-  for (const auto &dev : devices) {
-    const PhysicalLockModel model = physical_lock_model_from_api_type(dev.device_type);
-    if (model == PhysicalLockModel::UNKNOWN) continue;
-
-    const auto hit = nearby.find(dev.mac_pretty);
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "mac", dev.mac_pretty.c_str());
-    cJSON_AddStringToObject(o, "name", dev.name.c_str());
-    cJSON_AddStringToObject(o, "model", physical_lock_model_str(model));
-    cJSON_AddStringToObject(o, "device_type", dev.device_type.c_str());
-    cJSON_AddBoolToObject(o, "online", hit != nearby.end());
-    if (hit != nearby.end()) {
-      cJSON_AddNumberToObject(o, "rssi", hit->second.rssi);
-    } else {
-      cJSON_AddNullToObject(o, "rssi");
-    }
-    cJSON_AddItemToArray(arr, o);
-    ++shown;
-  }
-  ESP_LOGI(TAG, "GET /api/locks -> %u lock(s) of %u account device(s)",
-           shown, static_cast<unsigned>(devices.size()));
-  return reply_json_(req, json_take(arr, "[]").c_str());
-}
-
-esp_err_t PairingUi::handle_lock_link_(httpd_req_t *req) {
-  auto *self = static_cast<PairingUi *>(req->user_ctx);
-  self->touch_activity_();
-  std::string body = read_body_(req);
-  std::string mac = extract_json_str(body, "mac");
-  if (mac.empty()) {
-    return reply_error_(req, "400 Bad Request", "Missing lock mac.");
-  }
-  if (!self->cloud_.is_logged_in()) {
-    return reply_error_(req, "401 Unauthorized", "Sign in first.");
-  }
-  if (!self->keypad_paired_.load()) {
-    return reply_error_(req, "409 Conflict", "Link a keypad before linking a lock.");
-  }
-  // Same one-shot rule as /api/pair: re-linking goes through Reset.
-  if (self->lock_linked_.load()) {
-    return reply_error_(req, "409 Conflict",
-                        "A lock is already linked to this bridge. "
-                        "Press the Reset button to start over.");
-  }
-
-  std::vector<CloudClient::AccountDevice> devices;
-  std::string err;
-  if (!self->cloud_.list_devices(devices, err)) {
-    return reply_error_(req, "502 Bad Gateway", err);
-  }
-  const CloudClient::AccountDevice *found = find_account_device_(devices, mac);
-  if (found == nullptr) {
-    return reply_error_(req, "404 Not Found", "Lock not in this SwitchBot account.");
-  }
-
-  const PhysicalLockModel model = physical_lock_model_from_api_type(found->device_type);
-  if (model == PhysicalLockModel::UNKNOWN) {
-    return reply_error_(req, "400 Bad Request", "This SwitchBot device is not a supported Lock.");
-  }
-
-  // Bootstrap only: the lock communication key lets us install the bridge's
-  // shared keypad/lock key into the lock slot. It is not returned by the job,
-  // persisted to NVS, or used for day-to-day relay.
-  uint8_t lock_key_id = 0;
-  std::array<uint8_t, 16> lock_key{};
-  if (!fetch_comm_key_16_(self->cloud_, *found, "lock provisioning",
-                          lock_key_id, lock_key, err)) {
-    return reply_error_(req, "502 Bad Gateway", err);
-  }
-
-  LockLinker::Request lr;
-  lr.name = found->name;
-  lr.mac = found->mac_pretty;
-  lr.model = model;
-  lr.shared_key = self->shared_key_;
-  lr.shared_slot_id = shared_slot_for_family(
-      static_cast<KeypadFamily>(self->keypad_family_.load()));
-  lr.lock_key_id = lock_key_id;
-  lr.lock_key = lock_key;
-
-  std::string job_id = self->linker_.start(std::move(lr));
-  if (job_id.empty()) {
-    return reply_error_(req, "409 Conflict",
-                        "A lock-link job is already in progress.");
-  }
-  {
-    std::lock_guard<std::mutex> lk(self->jobs_mu_);
-    self->link_job_id_   = job_id;
-    self->link_notified_ = false;
-  }
-
-  return reply_json_(req,
-                     job_started_json_(job_id, LockLinker::step_count(),
-                                       [](uint8_t i) {
-                                         return LockLinker::step_label(i);
-                                       })
-                         .c_str());
 }
 
 esp_err_t PairingUi::handle_pair_(httpd_req_t *req) {
@@ -650,16 +503,6 @@ esp_err_t PairingUi::handle_pair_status_(httpd_req_t *req) {
   return reply_json_(
       req, job_status_json_(st, KeypadPairer::State::SUCCESS,
                             KeypadPairer::State::FAILED)
-               .c_str());
-}
-
-esp_err_t PairingUi::handle_lock_link_status_(httpd_req_t *req) {
-  auto *self = static_cast<PairingUi *>(req->user_ctx);
-  self->touch_activity_();
-  const LockLinker::Status st = self->linker_.status();
-  return reply_json_(
-      req, job_status_json_(st, LockLinker::State::SUCCESS,
-                            LockLinker::State::FAILED)
                .c_str());
 }
 

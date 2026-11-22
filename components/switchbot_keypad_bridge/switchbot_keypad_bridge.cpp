@@ -39,18 +39,11 @@ constexpr uint8_t RESPONSE_UNLOCK[5] = {0x98, 0x08, 0x7F, 0x7F, 0x00};
 constexpr uint8_t STATE_PAYLOAD_TAIL[13] = {0x08, 0x08, 0x41, 0x00, 0x00, 0x00, 0x00,
                                             0x80, 0xF2, 0xFB, 0x00, 0x00, 0x00};
 
-constexpr uint8_t SHARED_SLOT_ORIGINAL = 0x88;
-constexpr uint8_t SHARED_SLOT_VISION   = 0xC6;
-
 constexpr size_t AES_KEY_SIZE = 16;
 
 // Battery advert scan: one short active window per interval.
 constexpr uint32_t BATTERY_SCAN_DURATION_MS = 5000;
 constexpr uint32_t BATTERY_SCAN_RETRY_MS    = 30000;
-
-bool is_shared_slot(uint8_t slot) {
-  return slot == SHARED_SLOT_ORIGINAL || slot == SHARED_SLOT_VISION;
-}
 
 }  // namespace
 
@@ -165,33 +158,8 @@ void SwitchbotKeypadBridge::setup() {
     this->pairing_ui_.set_keypad_family(
         static_cast<KeypadFamily>(this->keypad_info_.family));
   }
-  this->linked_lock_pref_ =
-      global_preferences->make_preference<LinkedLockInfo>(0x534C4F43UL /* 'SLOC' */);
-  if (!this->linked_lock_pref_.load(&this->linked_lock_info_)) {
-    this->linked_lock_info_ = LinkedLockInfo{};
-  } else {
-    bool had_private_key_material = false;
-    for (uint8_t b : this->linked_lock_info_.reserved) {
-      if (b != 0) {
-        had_private_key_material = true;
-        break;
-      }
-    }
-    if (this->linked_lock_info_.valid != 0 &&
-        (had_private_key_material || !is_shared_slot(this->linked_lock_info_.slot_id))) {
-      ESP_LOGW(TAG, "Ignoring legacy linked-lock record that was not shared-key based");
-      this->linked_lock_info_ = LinkedLockInfo{};
-      this->save_and_sync_(this->linked_lock_pref_, &this->linked_lock_info_);
-    }
-  }
-  this->lock_linked_ = this->linked_lock_info_.valid != 0;
-  this->pairing_ui_.set_lock_linked(this->lock_linked_);
-  this->publish_linked_lock_();
   this->battery_scan_callbacks_ = new BatteryScanCallbacks(this);
   this->next_battery_scan_at_ = millis() + BATTERY_SCAN_RETRY_MS;
-  if (!this->lock_linked_) {
-    this->clear_lock_battery_();
-  }
 
   if (!this->prepare_keys_() || !this->prepare_ble_()) {
     this->mark_failed();
@@ -210,15 +178,6 @@ void SwitchbotKeypadBridge::setup() {
         this->pending_keypad_mac_ = mac;
         this->pending_keypad_family_ = family;
         this->pending_pair_apply_.store(true, std::memory_order_release);
-      });
-  this->pairing_ui_.set_on_lock_linked_callback(
-      [this](const std::string &name, const std::string &mac,
-             PhysicalLockModel model, uint8_t slot_id) {
-        this->pending_lock_name_ = name;
-        this->pending_lock_mac_ = mac;
-        this->pending_lock_model_ = model;
-        this->pending_lock_slot_id_ = slot_id;
-        this->pending_lock_apply_.store(true, std::memory_order_release);
       });
   // Setup mode: with no keypad linked yet, open the wizard right away
   // so the very first link needs no button press.
@@ -239,8 +198,6 @@ void SwitchbotKeypadBridge::loop() {
   }
 
   this->apply_pending_pairing_();
-  this->apply_pending_lock_link_();
-  this->apply_pending_lock_relay_();
   this->update_rearm_timer_();
 
   // Idle-close the wizard only once a keypad is linked: with nothing linked
@@ -272,10 +229,8 @@ void SwitchbotKeypadBridge::loop() {
     }
   }
 
-  if (this->keypad_battery_level_sensor_ != nullptr ||
-      this->lock_battery_level_sensor_ != nullptr) {
+  if (this->keypad_battery_level_sensor_ != nullptr) {
     this->apply_pending_keypad_battery_();
-    this->apply_pending_lock_battery_();
     this->maybe_finish_battery_scan_();
     this->maybe_start_battery_scan_();
   }
@@ -315,55 +270,6 @@ void SwitchbotKeypadBridge::apply_pending_pairing_() {
   }
 }
 
-void SwitchbotKeypadBridge::apply_pending_lock_link_() {
-  if (this->pending_lock_apply_.exchange(false, std::memory_order_acquire)) {
-    LinkedLockInfo info{};
-    if (parse_mac_pretty(this->pending_lock_mac_, info.mac)) {
-      info.valid = 1;
-      info.model = static_cast<uint8_t>(this->pending_lock_model_);
-      info.slot_id = this->pending_lock_slot_id_;
-      this->pending_lock_name_.copy(info.name, sizeof(info.name) - 1);
-    }
-    this->linked_lock_info_ = info;
-    this->lock_linked_ = info.valid != 0;
-    this->pairing_ui_.set_lock_linked(this->lock_linked_);
-    this->save_and_sync_(this->linked_lock_pref_, &this->linked_lock_info_);
-    this->publish_linked_lock_();
-    this->clear_lock_battery_();
-    this->next_battery_scan_at_ = millis() + 5000;
-    if (this->lock_linked_) {
-      ESP_LOGI(TAG, "Linked physical lock: '%s' (%s, shared_slot=0x%02X)",
-               this->linked_lock_info_.name,
-               physical_lock_model_str(static_cast<PhysicalLockModel>(this->linked_lock_info_.model)),
-               this->linked_lock_info_.slot_id);
-    } else {
-      ESP_LOGW(TAG, "Ignoring linked lock apply with invalid MAC");
-    }
-  }
-}
-
-void SwitchbotKeypadBridge::apply_pending_lock_relay_() {
-  if (this->pending_relay_apply_.exchange(false, std::memory_order_acquire)) {
-    if (!this->relay_ok_) {
-      ESP_LOGW(TAG, "Physical lock relay finished without a lock reply");
-      return;
-    }
-    switch (this->relay_command_.type) {
-      case CommandType::LOCK:
-        ESP_LOGI(TAG, "Physical lock relay confirmed Lock");
-        return;
-      case CommandType::UNLOCK:
-        ESP_LOGI(TAG, "Physical lock relay confirmed Unlock: method=%s index=%d",
-                 unlock_method_name(this->relay_command_.method),
-                 this->relay_command_.credential_index);
-        return;
-      default:
-        ESP_LOGD(TAG, "Physical lock replied to forwarded command");
-        return;
-    }
-  }
-}
-
 void SwitchbotKeypadBridge::reset_pairing() {
   ESP_LOGI(TAG, "Resetting links — rotating the shared key and re-opening the setup wizard");
 
@@ -384,14 +290,8 @@ void SwitchbotKeypadBridge::reset_pairing() {
   this->keypad_name_pref_.save(&empty);
   this->keypad_info_ = KeypadInfo{};
   this->keypad_info_pref_.save(&this->keypad_info_);
-  this->linked_lock_info_ = LinkedLockInfo{};
-  this->linked_lock_pref_.save(&this->linked_lock_info_);
   global_preferences->sync();
   this->publish_text_or_unlinked_(this->keypad_text_sensor_, nullptr);
-  this->lock_linked_ = false;
-  this->pairing_ui_.set_lock_linked(false);
-  this->publish_linked_lock_();
-  this->clear_lock_battery_();
   this->keypad_paired_ = false;
   this->pairing_ui_.set_keypad_paired(false);
   this->pairing_ui_.set_keypad_family(KeypadFamily::ORIGINAL);
@@ -438,10 +338,7 @@ void SwitchbotKeypadBridge::dump_config() {
   ESP_LOGCONFIG(TAG, "  Setup UI: port 80");
   ESP_LOGCONFIG(TAG, "  Face/palm rearm after: %ums (0 = disabled)",
                 static_cast<unsigned>(this->keypad_state_.rearm_after()));
-  ESP_LOGCONFIG(TAG, "  Physical lock relay: %s",
-                this->lock_linked_ ? this->linked_lock_info_.name : "Unlinked");
-  if (this->keypad_battery_level_sensor_ != nullptr ||
-      this->lock_battery_level_sensor_ != nullptr) {
+  if (this->keypad_battery_level_sensor_ != nullptr) {
     ESP_LOGCONFIG(TAG, "  Battery refresh interval: %us",
                   static_cast<unsigned>(this->battery_scan_interval_ms_ / 1000));
   }
@@ -551,8 +448,7 @@ void SwitchbotKeypadBridge::on_rx_frame_(const std::string &frame) {
 
 void SwitchbotKeypadBridge::handle_command_(const FrameHeader &header, const DecodedCommand &command) {
   // Publish decoded Home Assistant events immediately: the event reports the
-  // keypad action itself, so automations must not wait for the physical
-  // lock's BLE round-trip (which runs in parallel below).
+  // keypad action itself.
   switch (command.type) {
     case CommandType::LOCK:
       ESP_LOGI(TAG, "Lock");
@@ -583,31 +479,10 @@ void SwitchbotKeypadBridge::handle_command_(const FrameHeader &header, const Dec
       break;
   }
 
-  // With a physical lock linked, answer the keypad exactly like standalone
-  // mode and mirror side-effecting payloads onto the lock in the background.
-  // The keypad must never wait for, or receive, the physical lock's reply.
-  if (this->lock_linked_) {
-    this->send_local_response_(header, command);
-    switch (command.type) {
-      case CommandType::LOCK:
-      case CommandType::UNLOCK:
-        if (!this->relay_to_lock_async_(header, command)) {
-          ESP_LOGW(TAG, "Physical lock relay unavailable after local keypad response");
-        }
-        return;
-      case CommandType::STATE_POLL:
-      case CommandType::DOORBELL:
-      default:
-        return;
-    }
-  }
-
-  // Local answer only when no physical lock is linked.
   this->send_local_response_(header, command);
 }
 
-// Answer the keypad locally. Linked-lock mode uses the same path; the lock's
-// eventual reply is logged but never forwarded back to the keypad.
+// Answer the keypad locally with the lock-style reply it expects.
 void SwitchbotKeypadBridge::send_local_response_(const FrameHeader &header,
                                                  const DecodedCommand &command) {
   switch (command.type) {
@@ -636,101 +511,6 @@ void SwitchbotKeypadBridge::handle_state_poll_(const FrameHeader &header) {
   state_payload[0] = static_cast<uint8_t>(this->keypad_state_.lock_state());
   std::memcpy(state_payload + 1, STATE_PAYLOAD_TAIL, sizeof(STATE_PAYLOAD_TAIL));
   this->send_encrypted_response_(header, state_payload, sizeof(state_payload));
-}
-
-PhysicalLockClient::Config SwitchbotKeypadBridge::physical_lock_config_(uint8_t slot_id) const {
-  PhysicalLockClient::Config cfg;
-  cfg.mac = "";
-  if (this->linked_lock_info_.valid != 0) {
-    char mac[18];
-    std::snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
-                  this->linked_lock_info_.mac[0], this->linked_lock_info_.mac[1],
-                  this->linked_lock_info_.mac[2], this->linked_lock_info_.mac[3],
-                  this->linked_lock_info_.mac[4], this->linked_lock_info_.mac[5]);
-    cfg.mac = mac;
-    cfg.model = static_cast<PhysicalLockModel>(this->linked_lock_info_.model);
-    cfg.key_id = slot_id;
-    cfg.key = this->shared_key_;
-  }
-  return cfg;
-}
-
-bool SwitchbotKeypadBridge::relay_to_lock_async_(const FrameHeader &header,
-                                                 const DecodedCommand &command) {
-  if (command.type != CommandType::LOCK && command.type != CommandType::UNLOCK) {
-    ESP_LOGW(TAG, "Cannot relay unsupported keypad command");
-    return false;
-  }
-  if (this->session_.plaintext_size() == 0) {
-    ESP_LOGW(TAG, "Cannot relay command: no decrypted keypad plaintext");
-    return false;
-  }
-  if (this->lock_relay_busy_.exchange(true)) {
-    ESP_LOGW(TAG, "Lock relay still in flight — answering this command locally");
-    return false;
-  }
-  // The relay opens a central connection; make sure the battery advert scan
-  // isn't holding the radio.
-  this->stop_battery_scan_();
-
-  // Snapshot everything the task needs now: the session buffer is reused by
-  // the next keypad frame, and the config must not be read off-thread.
-  struct RelayCtx {
-    SwitchbotKeypadBridge *self;
-    PhysicalLockClient::Config cfg;
-    std::vector<uint8_t> plaintext;
-    DecodedCommand command;
-  };
-  auto *ctx = new RelayCtx{
-      this, this->physical_lock_config_(header.key_id),
-      {this->session_.plaintext(),
-       this->session_.plaintext() + this->session_.plaintext_size()},
-      command};
-
-  BaseType_t rc = xTaskCreatePinnedToCore(
-      [](void *raw) {
-        auto *c = static_cast<RelayCtx *>(raw);
-        std::vector<uint8_t> response;
-        std::string error;
-        bool result_posted = false;
-        auto post_relay_result = [c, &result_posted](bool ok) {
-          c->self->relay_command_  = c->command;
-          c->self->relay_ok_       = ok;
-          c->self->pending_relay_apply_.store(true, std::memory_order_release);
-          result_posted = true;
-        };
-        const bool ok = c->self->physical_lock_client_.send_plaintext(
-            c->cfg, c->plaintext.data(), c->plaintext.size(), response, error,
-            nullptr,
-            [&post_relay_result](const std::vector<uint8_t> &reply) {
-              // The keypad already got its local response. This callback only
-              // lets loop() log that the physical lock replied.
-              (void) reply;
-              post_relay_result(true);
-            });
-        if (!ok) {
-          ESP_LOGW(TAG, "Lock relay command failed: %s", error.c_str());
-        }
-        // If the lock never produced a response, hand the final outcome to
-        // loop() after send_plaintext() returns. Successful replies are noted
-        // immediately by the callback above.
-        if (!result_posted) {
-          post_relay_result(ok);
-        }
-        c->self->lock_relay_busy_.store(false);
-        delete c;
-        vTaskDelete(nullptr);
-      },
-      "lock-relay", 8192, ctx, tskIDLE_PRIORITY + 2, nullptr,
-      // Same core as the BT task, matching the pairer/linker jobs.
-      0);
-  if (rc != pdPASS) {
-    delete ctx;
-    this->lock_relay_busy_.store(false);
-    ESP_LOGW(TAG, "Could not start the lock relay task");
-    return false;
-  }
-  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -788,24 +568,8 @@ void SwitchbotKeypadBridge::publish_doorbell_() {
   this->on_doorbell_callbacks_.call();
 }
 
-void SwitchbotKeypadBridge::publish_linked_lock_() {
-  if (this->lock_linked_ && this->linked_lock_info_.valid != 0 &&
-      this->linked_lock_info_.name[0] != '\0') {
-    this->publish_text_or_unlinked_(this->linked_lock_text_sensor_,
-                                    this->linked_lock_info_.name);
-  } else {
-    this->publish_text_or_unlinked_(this->linked_lock_text_sensor_, nullptr);
-  }
-}
-
 void SwitchbotKeypadBridge::save_and_sync_(ESPPreferenceObject &pref,
                                            const KeypadInfo *value) {
-  pref.save(value);
-  global_preferences->sync();
-}
-
-void SwitchbotKeypadBridge::save_and_sync_(ESPPreferenceObject &pref,
-                                           const LinkedLockInfo *value) {
   pref.save(value);
   global_preferences->sync();
 }
@@ -857,10 +621,7 @@ void SwitchbotKeypadBridge::maybe_start_battery_scan_() {
 
   const bool wants_keypad =
       this->keypad_battery_level_sensor_ != nullptr && this->keypad_paired_;
-  const bool wants_lock = this->lock_battery_level_sensor_ != nullptr &&
-                          this->lock_linked_ &&
-                          this->linked_lock_info_.valid != 0;
-  if (!wants_keypad && !wants_lock) {
+  if (!wants_keypad) {
     this->next_battery_scan_at_ = now + BATTERY_SCAN_RETRY_MS;
     return;
   }
@@ -875,22 +636,12 @@ void SwitchbotKeypadBridge::maybe_start_battery_scan_() {
   }
 
   this->battery_scan_wants_keypad_ = wants_keypad;
-  this->battery_scan_wants_lock_ = wants_lock;
   this->keypad_battery_scan_found_ = false;
-  this->lock_battery_scan_found_ = false;
   this->battery_scan_keypad_known_ = this->keypad_info_.valid != 0;
   if (this->battery_scan_keypad_known_) {
     std::memcpy(this->battery_scan_keypad_mac_, this->keypad_info_.mac,
                 sizeof(this->battery_scan_keypad_mac_));
     this->battery_scan_keypad_family_ = this->keypad_info_.family;
-  }
-  if (wants_lock) {
-    std::memcpy(this->battery_scan_lock_mac_, this->linked_lock_info_.mac,
-                sizeof(this->battery_scan_lock_mac_));
-    this->battery_scan_lock_model_ =
-        static_cast<PhysicalLockModel>(this->linked_lock_info_.model);
-  } else {
-    this->battery_scan_lock_model_ = PhysicalLockModel::UNKNOWN;
   }
 
   NimBLEScan *scan = NimBLEDevice::getScan();
@@ -951,18 +702,6 @@ void SwitchbotKeypadBridge::handle_battery_advert_(const NimBLEAdvertisedDevice 
     }
   }
 
-  if (this->battery_scan_wants_lock_ && !this->lock_battery_scan_found_ &&
-      std::memcmp(mac.data(), this->battery_scan_lock_mac_, mac.size()) == 0) {
-    const std::vector<uint8_t> mfr_payload = switchbot_manufacturer_payload(adv);
-    const int battery = parse_lock_battery(
-        this->battery_scan_lock_model_, sd.data(), sd.size(),
-        mfr_payload.data(), mfr_payload.size());
-    if (battery >= 0) {
-      std::lock_guard<std::mutex> lk(this->rx_mutex_);
-      this->lock_battery_advert_value_ = battery;
-      this->lock_battery_advert_pending_ = true;
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -998,28 +737,11 @@ void SwitchbotKeypadBridge::apply_pending_keypad_battery_() {
                                     this->last_keypad_battery_, "Keypad");
 }
 
-void SwitchbotKeypadBridge::apply_pending_lock_battery_() {
-  int value;
-  {
-    std::lock_guard<std::mutex> lk(this->rx_mutex_);
-    if (!this->lock_battery_advert_pending_) return;
-    this->lock_battery_advert_pending_ = false;
-    value = this->lock_battery_advert_value_;
-  }
-
-  this->lock_battery_scan_found_ = true;
-  this->publish_battery_if_changed_(this->lock_battery_level_sensor_, value,
-                                    this->last_lock_battery_, "Lock");
-}
-
 void SwitchbotKeypadBridge::maybe_finish_battery_scan_() {
   if (!this->battery_scan_active_.load(std::memory_order_acquire)) {
     return;
   }
   if (this->battery_scan_wants_keypad_ && !this->keypad_battery_scan_found_) {
-    return;
-  }
-  if (this->battery_scan_wants_lock_ && !this->lock_battery_scan_found_) {
     return;
   }
   this->stop_battery_scan_();
@@ -1035,22 +757,13 @@ void SwitchbotKeypadBridge::stop_battery_scan_() {
     scan->clearResults();
   }
   this->battery_scan_wants_keypad_ = false;
-  this->battery_scan_wants_lock_ = false;
   this->keypad_battery_scan_found_ = false;
-  this->lock_battery_scan_found_ = false;
   this->battery_scan_keypad_known_ = false;
-  this->battery_scan_lock_model_ = PhysicalLockModel::UNKNOWN;
 }
 
 bool SwitchbotKeypadBridge::background_ble_busy_() const {
   return this->pairing_ui_.is_running() ||
-         this->lock_relay_busy_.load(std::memory_order_relaxed) ||
          (this->server_ != nullptr && this->server_->getConnectedCount() > 0);
-}
-
-void SwitchbotKeypadBridge::clear_lock_battery_() {
-  this->reset_battery_sensor_(this->lock_battery_level_sensor_,
-                              this->last_lock_battery_);
 }
 
 }  // namespace switchbot_keypad_bridge

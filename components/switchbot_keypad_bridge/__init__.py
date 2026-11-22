@@ -50,9 +50,7 @@ MULTI_CONF = False
 
 CONF_KEYPAD_ACTION = "keypad_action"
 CONF_KEYPAD = "keypad"
-CONF_LINKED_LOCK = "linked_lock"
 CONF_KEYPAD_BATTERY_LEVEL = "keypad_battery_level"
-CONF_LOCK_BATTERY_LEVEL = "lock_battery_level"
 CONF_BATTERY_SCAN_INTERVAL = "battery_scan_interval"
 CONF_REARM_AFTER = "rearm_after"
 CONF_RESET_BUTTON = "reset_button"
@@ -111,20 +109,9 @@ CONFIG_SCHEMA = cv.Schema(
             icon="mdi:lock-smart",
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
-        cv.Optional(CONF_LINKED_LOCK): text_sensor.text_sensor_schema(
-            icon="mdi:key",
-            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
-        ),
         # The keypad broadcasts its battery in its BLE advertisement; the
         # bridge picks it up with a short background scan once per interval.
         cv.Optional(CONF_KEYPAD_BATTERY_LEVEL): sensor.sensor_schema(
-            unit_of_measurement=UNIT_PERCENT,
-            device_class=DEVICE_CLASS_BATTERY,
-            state_class=STATE_CLASS_MEASUREMENT,
-            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
-            accuracy_decimals=0,
-        ),
-        cv.Optional(CONF_LOCK_BATTERY_LEVEL): sensor.sensor_schema(
             unit_of_measurement=UNIT_PERCENT,
             device_class=DEVICE_CLASS_BATTERY,
             state_class=STATE_CLASS_MEASUREMENT,
@@ -233,19 +220,11 @@ async def to_code(config):
         sens = await text_sensor.new_text_sensor(keypad_sensor_conf)
         cg.add(var.set_keypad_text_sensor(sens))
 
-    if linked_lock_conf := config.get(CONF_LINKED_LOCK):
-        sens = await text_sensor.new_text_sensor(linked_lock_conf)
-        cg.add(var.set_linked_lock_text_sensor(sens))
-
     if battery_conf := config.get(CONF_KEYPAD_BATTERY_LEVEL):
         batt = await sensor.new_sensor(battery_conf)
         cg.add(var.set_keypad_battery_level_sensor(batt))
 
-    if lock_battery_conf := config.get(CONF_LOCK_BATTERY_LEVEL):
-        batt = await sensor.new_sensor(lock_battery_conf)
-        cg.add(var.set_lock_battery_level_sensor(batt))
-
-    if config.get(CONF_KEYPAD_BATTERY_LEVEL) or config.get(CONF_LOCK_BATTERY_LEVEL):
+    if config.get(CONF_KEYPAD_BATTERY_LEVEL):
         cg.add(
             var.set_battery_scan_interval(
                 config[CONF_BATTERY_SCAN_INTERVAL].total_milliseconds

@@ -931,7 +931,7 @@ void test_unknown_commands_and_methods_are_dropped() {
   const auto iv = make_iv(0x3C);
   queue_iv(iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  // Unsupported frames cannot promote pending_ or reach the relay.
+  // Unsupported frames cannot promote pending_ or trigger an action.
   assert_dropped_without_response(session, encrypted_frame(iv, UNKNOWN));
   for (size_t method = 0; method <= 0xFF; ++method) {
     if (esphome::switchbot_keypad_bridge::unlock_method_index(
