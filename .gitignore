@@ -3,3 +3,9 @@ secrets.yaml
 __pycache__/
 *.pyc
 venv
+# Local data that must never be committed: keys, state, captures, installer config
+keypad.json
+lock.json
+state.json
+*.btsnoop
+eim_config.toml
