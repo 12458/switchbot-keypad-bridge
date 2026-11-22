@@ -10,15 +10,16 @@ decoded commands through two surfaces:
   ``on_unlock`` receives the unlock ``method`` and credential ``index`` as
   arguments; the others take none.
 
-The AES session key is generated on the device on first boot and kept in
-NVS — it is never part of the YAML configuration.
+The keypad is linked automatically from its own communication key, supplied
+through ``!secret`` values (``keypad_mac``, ``keypad_key_id``, ``keypad_key``).
+The bridge's AES session key is generated on the device on first boot and kept
+in NVS — it is never part of the YAML configuration.
 """
 
 from __future__ import annotations
 
-import gzip
 import logging
-from pathlib import Path
+import re
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
@@ -39,7 +40,7 @@ from esphome.const import (
     STATE_CLASS_MEASUREMENT,
     UNIT_PERCENT,
 )
-from esphome.core import CORE, HexInt, TimePeriod
+from esphome.core import CORE, TimePeriod
 
 LOGGER = logging.getLogger(__name__)
 
@@ -57,14 +58,10 @@ CONF_RESET_BUTTON = "reset_button"
 CONF_ON_LOCK = "on_lock"
 CONF_ON_UNLOCK = "on_unlock"
 CONF_ON_DOORBELL = "on_doorbell"
-CONF_PAIRING_UI = "pairing_ui"
+CONF_KEYPAD_MAC = "keypad_mac"
+CONF_KEYPAD_KEY_ID = "keypad_key_id"
+CONF_KEYPAD_KEY = "keypad_key"
 
-# Auto-generated id for the progmem array that carries the embedded UI.
-CONF_PAIRING_UI_HTML_ID = "pairing_ui_html_id"
-
-# The setup wizard is a single, self-contained HTML file living next to
-# this module. It doubles as a browser-openable design preview.
-PAIRING_UI_HTML = Path(__file__).parent / "pairing_ui.html"
 
 
 switchbot_keypad_bridge_ns = cg.esphome_ns.namespace("switchbot_keypad_bridge")
@@ -84,26 +81,40 @@ DoorbellTrigger = switchbot_keypad_bridge_ns.class_(
 )
 
 
-def _deprecated_pairing_ui(value):
-    """The on-device wizard is now always compiled in. Accept ``true`` for
-    backwards compatibility (with a deprecation warning) and reject ``false``
-    explicitly so users who tried to disable it learn what changed."""
-    v = cv.boolean(value)
-    if v is False:
-        raise cv.Invalid(
-            "pairing_ui: false is no longer supported — the on-device setup "
-            "wizard is always compiled in. Remove this option."
-        )
-    LOGGER.warning(
-        "switchbot_keypad_bridge: the 'pairing_ui' option is deprecated and "
-        "can be removed — the wizard is now always available."
-    )
-    return v
+_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+_KEY_ID_RE = re.compile(r"^[0-9A-Fa-f]{2}$")
+_KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
+
+
+def _keypad_mac(value):
+    value = cv.string_strict(value).strip()
+    if not _MAC_RE.match(value):
+        raise cv.Invalid("keypad_mac must look like B0:E9:FE:AA:BB:CC")
+    return value.replace("-", ":").upper()
+
+
+def _keypad_key_id(value):
+    value = cv.string_strict(value).strip()
+    if not _KEY_ID_RE.match(value):
+        raise cv.Invalid("keypad_key_id must be one byte in hex, e.g. e3")
+    return int(value, 16)
+
+
+def _keypad_key(value):
+    value = cv.string_strict(value).strip()
+    if not _KEY_RE.match(value):
+        raise cv.Invalid("keypad_key must be 32 hex characters (16 bytes)")
+    return bytes.fromhex(value)
 
 
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(SwitchbotKeypadBridge),
+        # The keypad's own communication key (SwitchBot-issued), normally
+        # supplied with !secret. Used to link the keypad automatically.
+        cv.Required(CONF_KEYPAD_MAC): _keypad_mac,
+        cv.Required(CONF_KEYPAD_KEY_ID): _keypad_key_id,
+        cv.Required(CONF_KEYPAD_KEY): _keypad_key,
         cv.Optional(CONF_KEYPAD_ACTION): event.event_schema(icon="mdi:gesture-tap"),
         cv.Optional(CONF_KEYPAD): text_sensor.text_sensor_schema(
             icon="mdi:lock-smart",
@@ -127,13 +138,11 @@ CONFIG_SCHEMA = cv.Schema(
             cv.positive_time_period_milliseconds,
             cv.Range(max=TimePeriod(milliseconds=0x7FFFFFFF)),
         ),
-        cv.Optional(CONF_PAIRING_UI): _deprecated_pairing_ui,
         cv.Optional(CONF_RESET_BUTTON): button.button_schema(
             ResetButton,
             entity_category=ENTITY_CATEGORY_CONFIG,
             icon="mdi:restart",
         ),
-        cv.GenerateID(CONF_PAIRING_UI_HTML_ID): cv.declare_id(cg.uint8),
         cv.Optional(CONF_ON_LOCK): automation.validate_automation(
             {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(LockTrigger)}
         ),
@@ -175,17 +184,6 @@ def _final_validate(config):
                 "NimBLE benefits from the extra heap."
             )
 
-    # The setup wizard binds to port 80 and reuses ESPHome's USE_WEBSERVER
-    # flag for HA discovery. Both clash with the official `web_server:`
-    # component, which also defines USE_WEBSERVER and (by default) listens
-    # on 80.
-    if "web_server" in full_config:
-        raise cv.Invalid(
-            "switchbot_keypad_bridge cannot coexist with the `web_server:` "
-            "component — both bind to port 80 and both define USE_WEBSERVER. "
-            "Remove `web_server:`."
-        )
-
     return config
 
 
@@ -209,6 +207,9 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_rearm_after(config[CONF_REARM_AFTER].total_milliseconds))
+    cg.add(var.set_keypad_mac(config[CONF_KEYPAD_MAC]))
+    cg.add(var.set_keypad_key_id(config[CONF_KEYPAD_KEY_ID]))
+    cg.add(var.set_keypad_key(cg.ArrayInitializer(*list(config[CONF_KEYPAD_KEY]))))
 
     if keypad_conf := config.get(CONF_KEYPAD_ACTION):
         keypad = await event.new_event(
@@ -234,25 +235,6 @@ async def to_code(config):
     if button_conf := config.get(CONF_RESET_BUTTON):
         btn = await button.new_button(button_conf)
         await cg.register_parented(btn, config[CONF_ID])
-
-    # Make Home Assistant show the "Visit Device" link on the device page.
-    # ESPHome's api component fills `webserver_port` in DeviceInfoResponse
-    # iff USE_WEBSERVER is defined; HA uses that field to construct the URL.
-    # We piggy-back on the same flag so the setup wizard gets discovered
-    # without requiring the user to also enable `web_server:` in YAML.
-    cg.add_define("USE_WEBSERVER")
-    cg.add_define("USE_WEBSERVER_PORT", 80)
-
-    # Bake the setup wizard's HTML into the firmware image as a
-    # gzip-compressed PROGMEM array (~4x smaller; served with
-    # Content-Encoding: gzip). `pairing_ui.html` is the single source of
-    # truth — no generated header to commit, no build step to run by hand.
-    # mtime=0 keeps the gzip header (and thus the build) reproducible.
-    html_bytes = gzip.compress(PAIRING_UI_HTML.read_bytes(), mtime=0)
-    html_arr = cg.progmem_array(
-        config[CONF_PAIRING_UI_HTML_ID], [HexInt(b) for b in html_bytes]
-    )
-    cg.add(var.set_pairing_ui_html(html_arr, len(html_bytes)))
 
     for trig_conf in config.get(CONF_ON_LOCK, []):
         trig = cg.new_Pvariable(trig_conf[CONF_TRIGGER_ID], var)
@@ -281,28 +263,11 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_BT_NIMBLE_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BT_NIMBLE_MAX_CONNECTIONS", 3)
 
-    # LWIP's default pool of 10 sockets is too tight for this device: the HA
-    # API, a log-stream client, mDNS, the wizard's httpd sessions and the
-    # cloud TLS client can all hold sockets at once — the TLS connect then
-    # fails with "failed to create socket" / "sock < 0".
-    add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 16)
-
     # Silence the NimBLE logger to keep heap and serial noise to a minimum.
     add_idf_sdkconfig_option("CONFIG_NIMBLE_CPP_LOG_LEVEL", 0)
     add_idf_sdkconfig_option("CONFIG_BT_NIMBLE_LOG_LEVEL", 0)
     add_idf_sdkconfig_option("CONFIG_BT_NIMBLE_LOG_LEVEL_NONE", True)
 
-    # The cloud client calls https://*.switchbot.net — pull in mbedTLS's
-    # built-in certificate bundle so esp_crt_bundle_attach() finds the CAs
-    # that sign those domains. Without CONFIG_MBEDTLS_CERTIFICATE_BUNDLE the
-    # TLS handshake fails with ESP_ERR_HTTP_CONNECT. ESPHome excludes some
-    # built-in IDF components by default; re-enable the ones whose headers
-    # this component uses directly. This includes cJSON in both the cloud
-    # client and pairing UI, plus the pairing UI's HTTP server.
-    add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE", True)
-    add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL", True)
-    include_builtin_idf_component("esp_http_client")
-    include_builtin_idf_component("esp-tls")
-    include_builtin_idf_component("json")
-    include_builtin_idf_component("esp_http_server")
+    # ESPHome excludes some built-in IDF components by default; re-enable the
+    # one whose headers this component uses directly (NimBLE host).
     include_builtin_idf_component("bt")

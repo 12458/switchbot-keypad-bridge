@@ -25,7 +25,7 @@
 #include "lock_protocol.h"
 #include "lock_session.h"
 #include "nimble_compat.h"
-#include "pairing_ui.h"
+#include "keypad_pairer.h"
 
 namespace esphome {
 namespace switchbot_keypad_bridge {
@@ -39,7 +39,7 @@ constexpr size_t KEYPAD_NAME_MAX = 48;
 // and the ESPHome-facing business logic on top of them.
 
 // ── Concurrency model ───────────────────────────────────────────────────────
-// Four execution contexts touch this component. The rule of thumb: only the
+// Three execution contexts touch this component. The rule of thumb: only the
 // main task acts; every other context hands data over and returns.
 //
 //   1. ESPHome main task — setup()/loop() and everything they call. The only
@@ -49,12 +49,9 @@ constexpr size_t KEYPAD_NAME_MAX = 48;
 //      scan callback. They only enqueue: connect/disconnect/RX frames into
 //      rx_queue_, keypad battery adverts into the keypad_battery_advert_* fields — both
 //      under rx_mutex_, both drained by loop().
-//   3. HTTP-server task (setup wizard) — handles requests, starts the keypad
-//      pairing job and reports Status snapshots. It does not publish
-//      entities or write NVS.
-//   4. Pairing FreeRTOS task ("kp-pair") — owned by its job class, which
-//      exposes progress snapshots under its own mutex. PairingUi::poll_jobs()
-//      observes completion from loop().
+//   3. Pairing FreeRTOS task ("kp-pair") — owned by KeypadPairer, which
+//      exposes progress snapshots under its own mutex. loop() starts the job
+//      and observes completion via poll_pairing_().
 class SwitchbotKeypadBridge : public Component {
   SUB_TEXT_SENSOR(keypad)
   SUB_SENSOR(keypad_battery_level)
@@ -66,19 +63,24 @@ class SwitchbotKeypadBridge : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_keypad_event(event::Event *ev) { this->keypad_event_ = ev; }
-  void set_pairing_ui_html(const uint8_t *html, size_t len) {
-    this->pairing_ui_.set_html(html, len);
-  }
+  // Keypad credentials from ESPHome secrets (the keypad's own communication
+  // key, as issued by SwitchBot). Used to link the keypad automatically.
+  void set_keypad_mac(const std::string &mac) { this->keypad_mac_ = mac; }
+  void set_keypad_key_id(uint8_t key_id) { this->keypad_key_id_ = key_id; }
+  void set_keypad_key(const std::array<uint8_t, 16> &key) { this->keypad_key_ = key; }
   void set_battery_scan_interval(uint32_t ms) { this->battery_scan_interval_ms_ = ms; }
   void set_rearm_after(uint32_t ms) { this->keypad_state_.set_rearm_after(ms); }
 
   // Report LOCKED on the next keypad poll, without publishing a Lock event. Safe to call from local ESPHome automations.
   void rearm();
 
-  bool is_pairing_active() const { return this->pairing_ui_.is_running(); }
+  bool is_pairing_active() const {
+    return this->pairer_.state() == KeypadPairer::State::RUNNING;
+  }
 
-  // Forgets the linked keypad, rotates the shared key in place and
-  // re-opens the setup wizard — no reboot. Invoked by ResetButton.
+  // Forgets the linked keypad, rotates the shared key in place and links the
+  // keypad again from the configured credentials — no reboot. Invoked by
+  // ResetButton.
   void reset_pairing();
 
   void add_on_lock_callback(std::function<void()> &&callback) {
@@ -184,15 +186,23 @@ class SwitchbotKeypadBridge : public Component {
   void push_disconnect_();
   void push_rx_(const std::string &frame);
 
-  // ----- On-device setup wizard ----------------------------------------------
+  // ----- Keypad linking (from the configured credentials) --------------------
 
-  PairingUi pairing_ui_{};
+  KeypadPairer pairer_{};
+  std::string keypad_mac_;
+  uint8_t keypad_key_id_{0};
+  std::array<uint8_t, 16> keypad_key_{};
+  std::string pair_job_id_;
+  uint32_t next_pair_attempt_at_{0};
 
+  // Start a link job when no keypad is linked and the retry delay elapsed.
+  void maybe_start_pairing_();
+  // Observe a finished job from loop().
+  void poll_pairing_();
   void apply_pending_pairing_();
 
-  // A finished pairing/link is observed by PairingUi::poll_jobs() from loop().
-  // The callback copies the completed job into these pending fields, then the
-  // apply block below publishes entities and writes NVS in one place.
+  // poll_pairing_() copies the completed job into these pending fields, then
+  // the apply block publishes entities and writes NVS in one place.
   std::atomic<bool> pending_pair_apply_{false};
   std::string pending_keypad_name_;
   std::string pending_keypad_mac_;
@@ -253,7 +263,7 @@ class SwitchbotKeypadBridge : public Component {
 };
 
 // Home Assistant reset button: forgets the keypad, rotates the shared key
-// and re-opens the setup wizard — all without a reboot.
+// and links the keypad again — all without a reboot.
 class ResetButton : public button::Button, public Parented<SwitchbotKeypadBridge> {
  protected:
   void press_action() override;

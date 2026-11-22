@@ -198,7 +198,9 @@ void KeypadPairer::execute_(Request &req) {
     return;
   }
 
-  const KeypadFamily family = req.family;
+  // The live advertisement decides the protocol dialect; the requested
+  // family is only the fallback when the advert was not recognised.
+  const KeypadFamily family = ident.is_keypad ? ident.family : req.family;
   ESP_LOGI(TAG, "Linking keypad as %s family", keypad_family_str(family));
   const FamilyPreset &preset = preset_for(family);
 

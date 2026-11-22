@@ -29,13 +29,14 @@ ota:
   - platform: esphome
     password: !secret ota_password
 
-# TLS in the setup wizard needs a valid system clock; SNTP keeps it set
-# even before Home Assistant connects.
-time:
-  - platform: sntp
-
 switchbot_keypad_bridge:
   id: keypad_bridge
+  # The keypad is linked automatically on first boot (and after Reset) using
+  # its own communication key. Put the keypad in pairing mode if linking fails;
+  # the bridge retries every minute.
+  keypad_mac: !secret keypad_mac
+  keypad_key_id: !secret keypad_key_id
+  keypad_key: !secret keypad_key
   # Rearm Keypad Vision's passive face/palm unlock after each unlock.
   # Default: 20s. Set 0s to rearm only on confirmed lock/door closure.
   rearm_after: 20s

@@ -45,6 +45,11 @@ constexpr size_t AES_KEY_SIZE = 16;
 constexpr uint32_t BATTERY_SCAN_DURATION_MS = 5000;
 constexpr uint32_t BATTERY_SCAN_RETRY_MS    = 30000;
 
+// Keypad linking: first attempt shortly after boot, then a retry once a minute
+// while unlinked so the keypad can be put into pairing mode at leisure.
+constexpr uint32_t PAIR_FIRST_ATTEMPT_MS = 8000;
+constexpr uint32_t PAIR_RETRY_MS         = 60000;
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -145,7 +150,6 @@ void SwitchbotKeypadBridge::setup() {
     }
   }
   this->keypad_paired_ = have_keypad;
-  this->pairing_ui_.set_keypad_paired(have_keypad);
 
   // Restore the keypad MAC + family used by the battery advert scan. Missing
   // for keypads linked before this field existed — the scan learns it then.
@@ -153,10 +157,6 @@ void SwitchbotKeypadBridge::setup() {
       global_preferences->make_preference<KeypadInfo>(0x534B4D43UL /* 'SKMC' */);
   if (!this->keypad_info_pref_.load(&this->keypad_info_)) {
     this->keypad_info_ = KeypadInfo{};
-  }
-  if (this->keypad_info_.valid != 0) {
-    this->pairing_ui_.set_keypad_family(
-        static_cast<KeypadFamily>(this->keypad_info_.family));
   }
   this->battery_scan_callbacks_ = new BatteryScanCallbacks(this);
   this->next_battery_scan_at_ = millis() + BATTERY_SCAN_RETRY_MS;
@@ -168,45 +168,16 @@ void SwitchbotKeypadBridge::setup() {
   ESP_LOGI(TAG, "Ready. Advertising on %s",
            NimBLEDevice::getAddress().toString().c_str());
 
-  this->pairing_ui_.set_shared_key(this->shared_key_);
-  this->pairing_ui_.set_on_paired_callback(
-      [this](const std::string &name, const std::string &mac,
-             KeypadFamily family) {
-        // Runs from PairingUi::poll_jobs() in loop(); keep the apply path
-        // centralized below so publishing and NVS writes stay in one place.
-        this->pending_keypad_name_ = name;
-        this->pending_keypad_mac_ = mac;
-        this->pending_keypad_family_ = family;
-        this->pending_pair_apply_.store(true, std::memory_order_release);
-      });
-  // Setup mode: with no keypad linked yet, open the wizard right away
-  // so the very first link needs no button press.
-  if (!have_keypad) {
-    if (this->pairing_ui_.start()) {
-      ESP_LOGI(TAG, "No keypad linked — starting setup mode");
-    } else {
-      ESP_LOGW(TAG, "Setup UI failed to start; check port 80 is free");
-    }
-  }
+  // With no keypad linked yet, loop() starts linking from the configured
+  // credentials shortly after boot; nothing to do here.
+  this->next_pair_attempt_at_ = millis() + PAIR_FIRST_ATTEMPT_MS;
 }
 
 void SwitchbotKeypadBridge::loop() {
-  // Observe finished wizard jobs from the main loop — this queues the pending
-  // applies below even when the browser stopped polling mid-job.
-  if (this->pairing_ui_.is_running()) {
-    this->pairing_ui_.poll_jobs();
-  }
-
+  this->poll_pairing_();
   this->apply_pending_pairing_();
+  this->maybe_start_pairing_();
   this->update_rearm_timer_();
-
-  // Idle-close the wizard only once a keypad is linked: with nothing linked
-  // the wizard is the device's whole purpose ("setup mode") and must stay
-  // reachable — closing it would strand the first-boot flow behind the Reset
-  // button, which needlessly rotates the shared key.
-  if (this->keypad_paired_ && this->pairing_ui_.stop_if_idle(millis())) {
-    ESP_LOGI(TAG, "Setup UI stopped after 5 minutes of inactivity");
-  }
 
   // Drain the RX queue. Swapping the vector out keeps the critical section
   // free of allocation and copying, so the NimBLE task never waits on it.
@@ -256,8 +227,6 @@ void SwitchbotKeypadBridge::apply_pending_pairing_() {
     this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
 
     this->keypad_paired_ = true;
-    this->pairing_ui_.set_keypad_paired(true);
-    this->pairing_ui_.set_keypad_family(this->pending_keypad_family_);
     this->last_keypad_battery_ = -1;
     // Pick the new keypad's battery up shortly, not a full interval away.
     this->next_battery_scan_at_ = millis() + 10000;
@@ -265,13 +234,71 @@ void SwitchbotKeypadBridge::apply_pending_pairing_() {
     this->publish_text_or_unlinked_(this->keypad_text_sensor_, name.c_str());
     ESP_LOGI(TAG, "Linked keypad: '%s' (nvs save %s)", name.c_str(),
              saved ? "ok" : "FAILED");
-
-    ESP_LOGI(TAG, "Setup UI remains open for lock linking until it is idle");
   }
 }
 
+void SwitchbotKeypadBridge::maybe_start_pairing_() {
+  if (this->keypad_paired_ || !this->pair_job_id_.empty() ||
+      this->is_pairing_active()) {
+    return;
+  }
+  if (static_cast<int32_t>(millis() - this->next_pair_attempt_at_) < 0) {
+    return;
+  }
+  this->next_pair_attempt_at_ = millis() + PAIR_RETRY_MS;
+
+  // The job runs blocking scans on the shared NimBLE scan singleton, and a
+  // connected keypad does not advertise: defer rather than fight either.
+  if (this->server_ != nullptr && this->server_->getConnectedCount() > 0) {
+    return;
+  }
+  this->stop_battery_scan_();
+
+  KeypadPairer::Request req;
+  req.keypad_mac = this->keypad_mac_;
+  // The pairer takes the real family from the keypad's live advertisement;
+  // start with the longer (Vision) step list.
+  req.family = KeypadFamily::VISION;
+  req.key_id = static_cast<int>(this->keypad_key_id_);
+  req.key.assign(this->keypad_key_.begin(), this->keypad_key_.end());
+  req.shared_token = this->shared_key_;
+  req.esp_mac = addr_bytes(NimBLEDevice::getAddress());
+
+  this->pair_job_id_ = this->pairer_.start(std::move(req));
+  if (this->pair_job_id_.empty()) {
+    ESP_LOGW(TAG, "Could not start the keypad link job");
+  } else {
+    ESP_LOGI(TAG, "Linking keypad %s — put it in pairing mode if this fails",
+             this->keypad_mac_.c_str());
+  }
+}
+
+void SwitchbotKeypadBridge::poll_pairing_() {
+  if (this->pair_job_id_.empty()) {
+    return;
+  }
+  const auto state = this->pairer_.state();
+  if (state != KeypadPairer::State::SUCCESS && state != KeypadPairer::State::FAILED) {
+    return;
+  }
+  const KeypadPairer::Status st = this->pairer_.status();
+  if (st.job_id != this->pair_job_id_) {
+    return;
+  }
+  this->pair_job_id_.clear();
+  if (state == KeypadPairer::State::FAILED) {
+    ESP_LOGW(TAG, "Keypad link failed (%s); retrying in %us", st.error.c_str(),
+             static_cast<unsigned>(PAIR_RETRY_MS / 1000));
+    return;
+  }
+  this->pending_keypad_name_ = this->keypad_mac_;
+  this->pending_keypad_mac_ = st.keypad_mac;
+  this->pending_keypad_family_ = st.family;
+  this->pending_pair_apply_.store(true, std::memory_order_release);
+}
+
 void SwitchbotKeypadBridge::reset_pairing() {
-  ESP_LOGI(TAG, "Resetting links — rotating the shared key and re-opening the setup wizard");
+  ESP_LOGI(TAG, "Resetting the keypad link — rotating the shared key and re-linking");
 
   // Rotate the key and swap it into the live crypto slot: the previously
   // linked keypad can no longer command the bridge, with no reboot needed.
@@ -281,7 +308,7 @@ void SwitchbotKeypadBridge::reset_pairing() {
     return;
   }
 
-  // Stop an in-flight battery scan window: the wizard's own blocking scans
+  // Stop an in-flight battery scan window: the pairing job's blocking scans
   // share the NimBLE scan singleton and must not race it.
   this->stop_battery_scan_();
 
@@ -293,8 +320,6 @@ void SwitchbotKeypadBridge::reset_pairing() {
   global_preferences->sync();
   this->publish_text_or_unlinked_(this->keypad_text_sensor_, nullptr);
   this->keypad_paired_ = false;
-  this->pairing_ui_.set_keypad_paired(false);
-  this->pairing_ui_.set_keypad_family(KeypadFamily::ORIGINAL);
   this->reset_battery_sensor_(this->keypad_battery_level_sensor_,
                               this->last_keypad_battery_);
 
@@ -304,18 +329,15 @@ void SwitchbotKeypadBridge::reset_pairing() {
   this->session_.forget_slot();
   this->keypad_state_.rearm();
 
-  // Re-enter setup mode straight away with the rotated key.
-  this->pairing_ui_.set_shared_key(this->shared_key_);
-  if (this->pairing_ui_.start()) {
-    ESP_LOGI(TAG, "Reset complete — re-entering setup mode");
-  } else {
-    ESP_LOGW(TAG, "Setup UI failed to start; check port 80 is free");
-  }
+  // Link the keypad again with the rotated key.
+  this->pair_job_id_.clear();
+  this->next_pair_attempt_at_ = millis() + 2000;
+  ESP_LOGI(TAG, "Reset complete — the keypad will be linked again shortly");
 }
 
 void ResetButton::press_action() {
   if (this->parent_->is_pairing_active()) {
-    ESP_LOGW(TAG, "Setup wizard is already active, ignoring Reset action");
+    ESP_LOGW(TAG, "A keypad link is in progress, ignoring Reset action");
     return;
   }
   this->parent_->reset_pairing();
@@ -335,7 +357,8 @@ void SwitchbotKeypadBridge::update_rearm_timer_() {
 void SwitchbotKeypadBridge::dump_config() {
   ESP_LOGCONFIG(TAG, "SwitchBot Keypad Bridge:");
   ESP_LOGCONFIG(TAG, "  BLE address: %s", NimBLEDevice::getAddress().toString().c_str());
-  ESP_LOGCONFIG(TAG, "  Setup UI: port 80");
+  ESP_LOGCONFIG(TAG, "  Keypad: %s (key id 0x%02X)", this->keypad_mac_.c_str(),
+                this->keypad_key_id_);
   ESP_LOGCONFIG(TAG, "  Face/palm rearm after: %ums (0 = disabled)",
                 static_cast<unsigned>(this->keypad_state_.rearm_after()));
   if (this->keypad_battery_level_sensor_ != nullptr) {
@@ -762,7 +785,7 @@ void SwitchbotKeypadBridge::stop_battery_scan_() {
 }
 
 bool SwitchbotKeypadBridge::background_ble_busy_() const {
-  return this->pairing_ui_.is_running() ||
+  return this->is_pairing_active() ||
          (this->server_ != nullptr && this->server_->getConnectedCount() > 0);
 }
 

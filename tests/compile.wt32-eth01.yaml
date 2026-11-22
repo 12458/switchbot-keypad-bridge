@@ -43,6 +43,9 @@ time:
 
 switchbot_keypad_bridge:
   id: keypad_bridge
+  keypad_mac: "B0:E9:FE:AA:BB:CC"
+  keypad_key_id: "e3"
+  keypad_key: "00112233445566778899aabbccddeeff"
   rearm_after: 20s
   keypad_action:
     name: Action
