@@ -13,7 +13,11 @@ psram:
   speed: 80MHz
 
 external_components:
-  - source: github://pierluigizagaria/switchbot-keypad-bridge
+  # Build from the local components/ folder next to this file. To use a published
+  # copy instead, replace this source with:  github://<owner>/<repo>@<branch>
+  - source:
+      type: local
+      path: components
     components: [switchbot_keypad_bridge]
 
 wifi:
