@@ -102,10 +102,14 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
   pairing agent), a packet capture shows the keypad discovering services, trying
   to write the notify descriptor and the IV request, getting ATT
   `Insufficient Encryption (0x0f)` for both, and disconnecting about 2.5 s later.
-  It sends **no SMP traffic at all**: it never starts pairing or encryption. So
-  the link cannot be encrypted at the Bluetooth layer, and the unauthenticated
-  AES-CTR frames remain the only protection. The flag is kept for trying other
-  keypad models; it is off by default and breaks a Vision keypad if enabled.
+  It sends **no SMP traffic of its own**: it never starts pairing or encryption.
+  Asking it to pair from the bridge side does not help either:
+  `--initiate-pairing` (which makes the kernel send an SMP Security Request) is
+  answered with `Pairing Failed: Pairing not supported (0x05)`. The keypad
+  explicitly refuses BLE pairing, so the link cannot be encrypted at the
+  Bluetooth layer and the unauthenticated AES-CTR frames remain the only
+  protection. Both flags stay for trying other keypad models; they are off by
+  default and break a Vision keypad if enabled.
 - **bleak 3.x:** `find_device_by_address` no longer supports `return_adv`;
   pairing uses a `BleakScanner` detection callback instead.
 
