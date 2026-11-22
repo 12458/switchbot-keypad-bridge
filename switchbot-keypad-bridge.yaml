@@ -24,6 +24,11 @@ logger:
   level: VERBOSE
 
 api:
+  # Encrypts the link to Home Assistant. Without it anyone on your network can
+  # read events and press the Reset button. Generate one with:
+  #   openssl rand -base64 32
+  encryption:
+    key: !secret api_encryption_key
 
 ota:
   - platform: esphome
