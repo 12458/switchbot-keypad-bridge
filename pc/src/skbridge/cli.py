@@ -7,7 +7,7 @@ import time
 
 from . import pair as pairmod
 from .peripheral import Peripheral
-from .protocol import CommandType, SWITCHBOT_OUI
+from .protocol import SLOT_ORIGINAL, SLOT_VISION, SWITCHBOT_OUI, CommandType
 from .session import Action, LockSession
 from .state import KeypadState, respond
 
@@ -18,7 +18,10 @@ def ts() -> str:
 
 async def run(args) -> None:
     st = pairmod.load_state()
-    session = LockSession(bytes.fromhex(st["shared_key"]))
+    slot = SLOT_VISION if st.get("family") == "vision" else SLOT_ORIGINAL
+    session = LockSession(bytes.fromhex(st["shared_key"]), expected_slot=slot)
+    loop = asyncio.get_running_loop()
+    expiry: list[asyncio.TimerHandle] = []
     state = KeypadState()
     periph: Peripheral
 
@@ -40,17 +43,29 @@ async def run(args) -> None:
         if reply:
             periph.notify(reply)
 
+    def expire_iv() -> None:
+        session.reset()
+        print(f"[{ts()}] session IV discarded ({args.iv_grace:g}s after disconnect)")
+
     def on_connection(up: bool) -> None:
         print(f"[{ts()}] device {'connected' if up else 'disconnected'}")
+        for handle in expiry:
+            handle.cancel()
+        expiry.clear()
         if up:
             session.reset_transport()
+        elif args.iv_grace >= 0:
+            # The keypad asks for a fresh IV on every connection, so an IV that
+            # outlives its connection is only an opening for replay/forgery.
+            expiry.append(loop.call_later(args.iv_grace, expire_iv))
 
     def on_paired(up: bool) -> None:
         print(f"[{ts()}] device {'paired (bonded)' if up else 'unpaired'}")
 
     periph = Peripheral(on_write, on_connection, args.adapter,
                         require_bonding=args.require_bonding, on_paired=on_paired,
-                        initiate_pairing=args.initiate_pairing)
+                        initiate_pairing=args.initiate_pairing,
+                        allowed_address=None if args.allow_any_device else st["keypad_mac"])
     await periph.start()
     addr = await periph.address()
     if bytes.fromhex(addr.replace(":", ""))[:3] != SWITCHBOT_OUI:
@@ -87,6 +102,11 @@ def main() -> None:
     pp.add_argument("--key-file", default="~/.config/opensb/keypad.json")
     pp.add_argument("--bridge-mac", help="override the address written into the keypad")
     rp = sub.add_parser("run", help="emulate the lock and print keypad events")
+    rp.add_argument("--iv-grace", type=float, default=5.0, metavar="SECONDS",
+                    help="discard the session IV this long after the keypad disconnects "
+                         "(default 5; negative keeps it until the next IV request)")
+    rp.add_argument("--allow-any-device", action="store_true",
+                    help="accept connections from any address, not just the paired keypad")
     rp.add_argument("--require-bonding", action="store_true",
                     help="experimental: require an encrypted/bonded BLE link")
     rp.add_argument("--initiate-pairing", action="store_true",

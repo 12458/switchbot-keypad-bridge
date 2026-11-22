@@ -59,10 +59,14 @@ def _xcrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 class LockSession:
-    def __init__(self, key: bytes, rng: Callable[[int], bytes] = os.urandom) -> None:
+    def __init__(self, key: bytes, rng: Callable[[int], bytes] = os.urandom,
+                 expected_slot: int | None = None) -> None:
         self.key = key
         self._rng = rng
-        self.slot_id = 0
+        # When set, IV requests for any other slot are ignored instead of being
+        # treated as a session reset (an unauthenticated way to disrupt the keypad).
+        self.expected_slot = expected_slot
+        self.slot_id = expected_slot or 0
         self.active = _Ctx()
         self.pending = _Ctx()
         self.retired = _Ctx()
@@ -101,6 +105,9 @@ class LockSession:
 
         if self._is_iv_request(frame):
             requested = frame[7]
+            if self.expected_slot is not None and requested != self.expected_slot:
+                log.warning("Ignoring IV request for unexpected slot 0x%02X", requested)
+                return Action.NONE
             if requested != self.slot_id:
                 log.info("Token slot: 0x%02X", requested)
                 self.active, self.pending, self.retired = _Ctx(), _Ctx(), _Ctx()

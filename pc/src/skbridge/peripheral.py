@@ -8,6 +8,7 @@ from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method
 
+from .guard import ConnectionGuard, addr_from_path
 from .protocol import ADV_COMPANY_ID, ADV_NAME, ADV_PAYLOAD, GATT_RX, GATT_SERVICE, GATT_TX
 
 log = logging.getLogger("skbridge.peripheral")
@@ -68,7 +69,8 @@ class _Char(ServiceInterface):
     @method()
     def WriteValue(self, value: "ay", options: "a{sv}"):
         if self.on_write:
-            self.on_write(bytes(value))
+            dev = options.get("device")
+            self.on_write(bytes(value), dev.value if dev is not None else None)
 
     @method()
     def StartNotify(self):
@@ -181,11 +183,14 @@ class Peripheral:
                  on_connection: Callable[[bool], None], adapter: str = "hci0",
                  require_bonding: bool = False,
                  on_paired: Callable[[bool], None] | None = None,
-                 initiate_pairing: bool = False):
+                 initiate_pairing: bool = False,
+                 allowed_address: str | None = None):
         self.adapter = f"/org/bluez/{adapter}"
         self.on_connection = on_connection
         self.on_paired = on_paired
         self.initiate_pairing = initiate_pairing
+        self.guard = ConnectionGuard(allowed_address)
+        self._on_write = on_write
         self.require_bonding = require_bonding or initiate_pairing
         self.bus: MessageBus | None = None
         tx_flags, rx_flags = ["notify"], ["write", "write-without-response"]
@@ -193,7 +198,22 @@ class Peripheral:
             tx_flags.append("encrypt-notify")
             rx_flags.append("encrypt-write")
         self.tx = _Char(GATT_TX, tx_flags)
-        self.rx = _Char(GATT_RX, rx_flags, on_write=on_write)
+        self.rx = _Char(GATT_RX, rx_flags, on_write=self._guarded_write)
+
+    def _guarded_write(self, data: bytes, device_path: str | None) -> None:
+        addr = addr_from_path(device_path)
+        if not self.guard.accepts_write(addr):
+            log.warning("dropping write from %s (not the admitted connection)", addr)
+            return
+        self._on_write(data)
+
+    async def _disconnect(self, device_path: str) -> None:
+        try:
+            await self.bus.call(Message(
+                destination="org.bluez", path=device_path,
+                interface="org.bluez.Device1", member="Disconnect"))
+        except Exception as err:  # noqa: BLE001
+            log.warning("could not disconnect %s: %r", device_path, err)
 
     def notify(self, data: bytes) -> None:
         self.tx.push(data)
@@ -240,9 +260,17 @@ class Peripheral:
             changed = msg.body[1]
             if "Connected" in changed:
                 up = bool(changed["Connected"].value)
-                self.on_connection(up)
-                if up and self.initiate_pairing:
-                    asyncio.ensure_future(self._pair(msg.path))
+                addr = addr_from_path(msg.path)
+                if up:
+                    if not self.guard.admit(addr):
+                        log.warning("rejecting connection from %s", addr)
+                        asyncio.ensure_future(self._disconnect(msg.path))
+                        return False
+                    self.on_connection(True)
+                    if self.initiate_pairing:
+                        asyncio.ensure_future(self._pair(msg.path))
+                elif self.guard.release(addr):
+                    self.on_connection(False)
             if "Paired" in changed and self.on_paired:
                 self.on_paired(bool(changed["Paired"].value))
         return False

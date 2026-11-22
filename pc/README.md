@@ -120,6 +120,29 @@ filtering (per IV, per method+credential) cannot stop a forged, previously unsee
 action. BLE pairing is not required, and a Keypad Vision will not do it (see Findings). Treat accordingly if this ever controls a real
 door. `state.json` holds the shared key; keep it private.
 
+## Hardening (PC bridge)
+
+Because the keypad cannot bond (see Findings) and AES-CTR is malleable, the bridge
+narrows what an attacker in radio range can do. The decoded capture shows the
+Vision keypad requests a **fresh IV on every connection** and before each action,
+so none of this should affect it (tested against one keypad only):
+
+- **Address allow-list:** only the paired keypad's address (`keypad_mac` in
+  `state.json`) is admitted; other devices are disconnected. A determined attacker
+  can spoof an address, so this stops casual attempts only.
+  `--allow-any-device` turns it off.
+- **One connection at a time:** a second connection is refused, and writes from
+  anything but the admitted connection are dropped.
+- **IV expires after disconnect:** the session IV is discarded 5 s after the keypad
+  disconnects (`--iv-grace`, negative keeps it). Previously it stayed valid until the
+  next IV request, which would let a sniffed frame be bit-flipped and replayed for
+  minutes. If a keypad ever reconnects mid-session without a new IV, its first
+  command would be dropped; capture a weak-signal reconnect to check.
+- **Wrong-slot IV requests are ignored** instead of resetting the session.
+
+These reduce the window but do not make a forged unlock impossible: do not let an
+unlock event alone open anything important.
+
 ## Not done
 
 Physical-lock relay, Home Assistant/MQTT publishing, persistent MAC spoofing
