@@ -97,6 +97,15 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
   `run` is the real test.
 - **Quirks seen in a live run:** rapid connect/disconnect pairs and a repeated
   connect before an unlock are normal keypad behaviour.
+- **BLE bonding does not work with Keypad Vision (tested).** With
+  `skbridge run --require-bonding` (encrypted characteristics plus a Just Works
+  pairing agent), a packet capture shows the keypad discovering services, trying
+  to write the notify descriptor and the IV request, getting ATT
+  `Insufficient Encryption (0x0f)` for both, and disconnecting about 2.5 s later.
+  It sends **no SMP traffic at all**: it never starts pairing or encryption. So
+  the link cannot be encrypted at the Bluetooth layer, and the unauthenticated
+  AES-CTR frames remain the only protection. The flag is kept for trying other
+  keypad models; it is off by default and breaks a Vision keypad if enabled.
 - **bleak 3.x:** `find_device_by_address` no longer supports `return_adv`;
   pairing uses a `BleakScanner` detection callback instead.
 
@@ -104,7 +113,7 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
 
 Inherited from the ESP32 bridge: AES-CTR has no authentication tag, so replay
 filtering (per IV, per method+credential) cannot stop a forged, previously unseen
-action. BLE pairing is not required. Treat accordingly if this ever controls a real
+action. BLE pairing is not required, and a Keypad Vision will not do it (see Findings). Treat accordingly if this ever controls a real
 door. `state.json` holds the shared key; keep it private.
 
 ## Not done
