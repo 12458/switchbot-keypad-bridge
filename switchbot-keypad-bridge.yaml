@@ -25,7 +25,9 @@ wifi:
   password: !secret wifi_password
 
 logger:
-  level: VERBOSE
+  # Do not use VERBOSE for normal operation: it prints your Wi-Fi password and
+  # other connection details in the log.
+  level: DEBUG
 
 api:
   # Encrypts the link to Home Assistant. Without it anyone on your network can
