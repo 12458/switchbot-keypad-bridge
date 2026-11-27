@@ -264,7 +264,7 @@ async def to_code(config):
     add_idf_component(
         name="esp-nimble-cpp",
         repo="https://github.com/h2zero/esp-nimble-cpp.git",
-        ref="2.5.0",
+        ref="2.6.0",
     )
 
     # Switch the BT stack from Bluedroid to NimBLE.
