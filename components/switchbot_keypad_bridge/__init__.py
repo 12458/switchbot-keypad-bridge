@@ -2,8 +2,8 @@
 
 This external component emulates a SwitchBot Lock BLE peripheral so a linked
 SwitchBot Keypad can deliver encrypted unlock/lock commands. The bridge
-decrypts the frames in-place using mbed-TLS / PSA Crypto and exposes the
-decoded commands through two surfaces:
+authenticates and decrypts the frames using ESP-IDF's AES-128-GCM engine and
+exposes the decoded commands through two surfaces:
 
 - A standard ESPHome ``event`` entity (``Lock``/``Unlock``/``Doorbell`` types).
 - ESPHome automation triggers (``on_lock`` / ``on_unlock`` / ``on_doorbell``).

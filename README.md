@@ -43,7 +43,7 @@ is virtual.
 ## 🧠 How it works
 
 A SwitchBot Keypad is not a dumb button matrix: it encrypts every command with
-AES-CTR and only talks to a device that advertises like a SwitchBot Lock,
+AES-128-GCM and only talks to a device that advertises like a SwitchBot Lock,
 answers the lock GATT protocol, **and** carries a `B0:E9:FE` SwitchBot MAC.
 The bridge plays that part end to end:
 
@@ -54,8 +54,8 @@ sequenceDiagram
     participant HA as 🏠 Home Assistant
 
     Note over B: advertises as a SwitchBot Lock<br/>(spoofed B0:E9:FE MAC)
-    K->>B: encrypted unlock frame (AES-CTR)
-    B->>B: decrypt → method + credential slot
+    K->>B: encrypted unlock frame (AES-128-GCM)
+    B->>B: verify tag + decrypt → method + credential slot
     B-->>K: encrypted lock-style ACK
     B->>HA: event: Unlock (fingerprint, slot 0)
     HA->>HA: your automation runs 🎉
@@ -319,8 +319,8 @@ as locked and cancels pending automatic rearm. No button entity is required.
   bytes. The Keypad Vision filters scan results on this prefix and would
   otherwise ignore the bridge.
 - **NimBLE, not the ESPHome BLE stack** — the component drives NimBLE directly
-  (via the `esp-nimble-cpp` managed component) and uses the mbed-TLS PSA Crypto
-  API that already ships with ESP-IDF. No extra Python or C++ dependencies —
+  (via the `esp-nimble-cpp` managed component) and uses ESP-IDF's hardware-accelerated
+  mbed-TLS AES-128-GCM API. No extra Python or C++ dependencies —
   but it cannot coexist with ESPHome's own BLE stack (`esp32_ble`,
   `esp32_ble_tracker`, `esp32_improv`, …).
 - **Key hygiene** — reset rotates the bridge's session key, so a previously
@@ -328,45 +328,39 @@ as locked and cancels pending automatic rearm. No button entity is required.
 
 ## Security limits
 
-The keypad protocol uses AES-CTR without a message authentication tag. CTR
-encryption does not prove who sent a command or detect deliberate changes to
-its ciphertext. The bridge does not currently require authenticated BLE
-pairing. An attacker able to capture and submit frames under a still-valid IV
-can forge a previously unseen command; action deduplication cannot prevent
-that. Requiring authenticated BLE would need compatibility testing with the
-keypad, and adding a tag only on the bridge would not change the keypad's
-protocol. Treat these limits as part of the threat model when using the bridge
-to control physical access.
+The bridge exclusively speaks SwitchBot's post-[CVE-2026-8374](https://app.opencve.io/cve/CVE-2026-8374)
+**AES-128-GCM** protocol with no AES-CTR fallback. Update your keypad firmware
+before pairing (Keypad / Keypad Touch ≥ V2.9, Keypad Vision ≥ V2.5,
+Keypad Vision Pro ≥ V1.0); legacy AES-CTR keypads are rejected.
 
-The bridge accepts only supported commands and unlock methods (PIN, NFC,
-fingerprint, face and palm). Unsupported frames are dropped. For each IV, it remembers LOCK and every accepted
-method/credential-byte pair until that IV is discarded, including across
-ordinary BLE reconnects. The history has fixed memory use and never evicts an
-earlier action. Changing ignored trailing bytes or the payload length cannot
-make a repeated decoded action execute again.
+Each session negotiates a 12-byte random GCM IV (`mode = 0x01`) and increments
+it big-endian by `+1` after every accepted encrypted command, preventing
+ciphertext bit-flipping and frame replay across all command types. Because
+SwitchBot's 4-byte wire header truncates the GCM authentication tag to **2 bytes
+(16 bits)** and Keypad Vision refuses BLE link-layer pairing (`Pairing not
+supported`), the bridge verifies the 2-byte tag in constant time and enforces
+strict anti-brute-force controls:
 
-Consequently, a second legitimate identical action in the same IV is also
-dropped: the protocol provides no authenticated per-command counter to tell
-it apart from a replay. Adopting a new IV permits the action again. State polls
-and doorbell presses may repeat. Vision's one-action predecessor hand-off
-remains bounded by protocol events and is revoked at a transport boundary.
+- on any GCM tag verification failure, all live IVs are immediately wiped, the
+  peer is disconnected, and connections are refused under exponential backoff
+  (2 s → 4 s → … → 60 s);
+- only the paired keypad's address is admitted, and only one connection at a
+  time (a determined attacker can spoof an address, so this stops casual
+  attempts);
+- the session IV is discarded `iv_expire_after` (5 s) after the keypad
+  disconnects;
+- IV requests that name a slot other than the paired keypad's are ignored
+  instead of resetting the session;
+- only supported commands and unlock methods (PIN, NFC, fingerprint, face and
+  palm) are accepted; unsupported frames are dropped.
 
-To narrow what someone in radio range can do, the bridge also:
+Vision's one-action predecessor hand-off remains bounded by protocol events and
+is revoked at a transport boundary. Because the wire tag is truncated to 16 bits
+and BLE link-layer bonding is unsupported by the keypad, treat these limits as
+part of your threat model when controlling physical access.
 
-- admits only the paired keypad's address, and only one connection at a time
-  (a determined attacker can spoof an address, so this stops casual attempts);
-- drops the session IV `iv_expire_after` (5 s) after the keypad disconnects, so a
-  sniffed frame cannot be bit-flipped and replayed long after the keypad is gone;
-- ignores IV requests that name a slot other than the paired keypad's, instead
-  of treating them as a session reset.
-
-A Keypad Vision refuses BLE pairing outright (it answers a security request with
-`Pairing not supported`), so the link cannot be encrypted at the Bluetooth layer.
-These measures reduce the window but do not make a forged unlock impossible: do
-not let an unlock event alone open anything important.
-
-Host-side regression tests cover the action history, altered payloads,
-unsupported commands and IV hand-off boundaries:
+Host-side regression tests cover GCM authentication, nonce progression, bit-flip
+rejection, unsupported commands and IV hand-off boundaries:
 
 ```sh
 sh tests/run_lock_session_tests.sh

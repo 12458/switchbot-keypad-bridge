@@ -10,7 +10,7 @@ controller. Prints events only: no lock relay, no Home Assistant/MQTT, no cloud.
 
 ```
 Keypad ──BLE──▶ BlueZ GATT server (peripheral.py)
-                  └─ LockSession (session.py): IV handshake, AES-CTR, replay filter
+                  └─ LockSession (session.py): IV handshake, AES-128-GCM, nonce progression
                        └─ decode (protocol.py) ─▶ print + canned lock reply (state.py)
 ```
 
@@ -80,8 +80,11 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
     `cba20002-…`, bridge notifies on `cba20003-…`.
   - Advertised as `WoLock`, manufacturer data company `0x0927`, payload
     `00 10 A5 B8 00 00 00`.
-  - Session: keypad sends `57 00 00 00 0F 21 03 <slot>`; bridge replies
-    `01 00 00 00 <16-byte IV>`; frames are `57 <slot> IV[0] IV[1] AES-CTR(body)`.
+  - Session (AES-128-GCM only, no CTR fallback): keypad sends
+    `57 00 00 00 0F 21 03 <slot>`; bridge replies
+    `01 00 01 00 <12-byte IV> 00 00 00 00`; frames are
+    `57 <slot> tag[0] tag[1] AES-128-GCM(body)`, with the 12-byte IV
+    incremented big-endian by `+1` after each accepted command.
   - Unlock body `0F 4E 01 03 <method> 80 <index>`; methods: PIN `04`, NFC `08`,
     fingerprint `0C`, face `18`, palm `20`. Lock is `0F 4E 01 03 00 00 00 00`.
     State poll `0F 4F 81 xx`, doorbell `01 03`.
@@ -107,25 +110,29 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
   `--initiate-pairing` (which makes the kernel send an SMP Security Request) is
   answered with `Pairing Failed: Pairing not supported (0x05)`. The keypad
   explicitly refuses BLE pairing, so the link cannot be encrypted at the
-  Bluetooth layer and the unauthenticated AES-CTR frames remain the only
-  protection. Both flags stay for trying other keypad models; they are off by
-  default and break a Vision keypad if enabled.
+  Bluetooth layer and the AES-128-GCM frames (with 2-byte truncated tags) remain
+  the only protection. Both flags stay for trying other keypad models; they are
+  off by default and break a Vision keypad if enabled.
 - **bleak 3.x:** `find_device_by_address` no longer supports `return_adv`;
   pairing uses a `BleakScanner` detection callback instead.
 
 ## Security limits
 
-Inherited from the ESP32 bridge: AES-CTR has no authentication tag, so replay
-filtering (per IV, per method+credential) cannot stop a forged, previously unseen
-action. BLE pairing is not required, and a Keypad Vision will not do it (see Findings). Treat accordingly if this ever controls a real
-door. `state.json` holds the shared key; keep it private.
+Inherited from the ESP32 bridge: SwitchBot's post-CVE-2026-8374 AES-128-GCM
+protocol (required here; AES-CTR fallback is removed) authenticates commands and
+increments a 12-byte IV per command, preventing bit-flipping and replay.
+However, the wire header truncates the GCM tag to 2 bytes (16 bits) and a Keypad
+Vision refuses BLE pairing (see Findings). `state.json` holds the shared key;
+keep it private.
 
 ## Hardening (PC bridge)
 
-Because the keypad cannot bond (see Findings) and AES-CTR is malleable, the bridge
-narrows what an attacker in radio range can do. The decoded capture shows the
-Vision keypad requests a **fresh IV on every connection** and before each action,
-so none of this should affect it (tested against one keypad only):
+Because the keypad cannot bond (see Findings) and SwitchBot's GCM wire tag is
+truncated to 16 bits, the bridge narrows what an attacker in radio range can do:
+
+- **Constant-time tag verification + disconnect/backoff:** any GCM tag mismatch
+  immediately wipes all live IVs, disconnects the peer, and rejects reconnects
+  under exponential backoff (2 s → 60 s).
 
 - **Address allow-list:** only the paired keypad's address (`keypad_mac` in
   `state.json`) is admitted; other devices are disconnected. A determined attacker
@@ -154,7 +161,7 @@ round-trip, and observed events for face/palm/PIN/NFC/doorbell.
 | File | Role |
 |---|---|
 | `protocol.py` | frame decoding, UUIDs, canned replies (port of `lock_protocol.cpp`) |
-| `session.py` | IV handshake, AES-CTR, replay/hand-off logic (port of `lock_session.cpp`) |
+| `session.py` | IV handshake, AES-128-GCM, nonce progression & hand-off logic (port of `lock_session.cpp`) |
 | `state.py` | emulated lock state and replies |
 | `peripheral.py` | BlueZ GATT server + advertisement via `dbus-fast` |
 | `pair.py` | keypad linking via `opensb-core` (port of `keypad_pairer.cpp`) |
