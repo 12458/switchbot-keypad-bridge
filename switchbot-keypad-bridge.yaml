@@ -23,6 +23,7 @@ external_components:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  min_auth_mode: WPA3
 
 logger:
   # Do not use VERBOSE for normal operation: it prints your Wi-Fi password and
@@ -38,7 +39,7 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    encryption:
 
 switchbot_keypad_bridge:
   id: keypad_bridge

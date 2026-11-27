@@ -32,7 +32,6 @@ Copy `secrets.example.yaml` to `secrets.yaml` and fill in your values:
 ```yaml
 wifi_ssid: "your_network_name"
 wifi_password: "your_wifi_password"
-ota_password: "a_strong_ota_password"
 api_encryption_key: "output of: openssl rand -base64 32"
 keypad_mac: "B0:E9:FE:AA:BB:CC"
 keypad_key_id: "e3"
