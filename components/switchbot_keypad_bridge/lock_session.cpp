@@ -4,7 +4,6 @@
 
 #include <esp_random.h>
 
-#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "aes_ctr.h"
 #include "hex_format.h"
@@ -26,6 +25,7 @@ constexpr uint8_t VISION_KEY_SLOT = 0xC6;
 constexpr size_t SESSION_IV_REQ_MIN = 8;
 
 constexpr size_t IV_RESPONSE_HEADER = 4;  // iv_response_ prefix before the IV bytes
+constexpr size_t IV_RESPONSE_PAD_OFFSET = IV_RESPONSE_HEADER + LockSession::GCM_IV_SIZE;
 
 }  // namespace
 
@@ -77,7 +77,7 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
       this->retired_ = CryptoContext{};
       this->slot_id_ = requested_slot;
     }
-    ESP_LOGD(TAG, "IV request");
+    ESP_LOGD(TAG, "IV request (AES-128-GCM)");
     // Do not overwrite active_ yet. Vision-family keypads can send a delayed
     // state poll from the previous generation after requesting the next IV.
     this->ensure_pending_iv_();
@@ -98,25 +98,79 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
     return Action::NONE;
   }
 
+  if (!this->has_key_) {
+    ESP_LOGW(TAG, "Dropping encrypted frame: AES key not set");
+    return Action::NONE;
+  }
+
   // Refuse encrypted frames before any IV has been negotiated for this key.
-  // BLE reconnects may preserve active_, but a fresh boot/reset must not
-  // decrypt against a zero or unrelated IV.
   if (!this->active_.valid && !this->pending_.valid) {
     ESP_LOGW(TAG, "Dropping encrypted frame: no IV negotiated");
     return Action::NONE;
   }
 
-  // The protocol echoes IV[0..1] as seq_a/seq_b. Prefer pending_ when the
-  // keypad has switched, then active_, then the one short-lived predecessor
-  // retained for the Fast Unlock race. Valid contexts always have distinct
-  // seq pairs and pending_/retired_ never coexist.
-  const bool uses_pending = this->seq_matches_(this->pending_, this->header_);
-  const bool uses_active = this->seq_matches_(this->active_, this->header_);
-  const bool uses_retired = this->seq_matches_(this->retired_, this->header_);
-  if (!uses_pending && !uses_active && !uses_retired) {
-    ESP_LOGW(TAG, "Dropping frame: seq_a/seq_b mismatch (cross-session replay?)");
+  const size_t ct_len = frame.size() - HEADER_LEN;
+  if (ct_len > MAX_PAYLOAD) {
+    ESP_LOGW(TAG, "Dropping frame with invalid payload length: %zu", ct_len);
+    this->retired_ = CryptoContext{};
     return Action::NONE;
   }
+
+  const uint8_t *ciphertext = reinterpret_cast<const uint8_t *>(frame.data() + HEADER_LEN);
+  const uint8_t wire_tag[2] = {this->header_.tag_a, this->header_.tag_b};
+
+  // Under AES-128-GCM, bytes 2..3 carry the truncated 2-byte tag rather than
+  // IV[0..1]. Try each valid generation in priority order (pending -> active
+  // -> retired), preferring a candidate that both verifies its GCM tag and
+  // decodes to a supported command so a 1-in-65,536 accidental 2-byte tag hit
+  // on another generation cannot mask a genuine frame.
+  enum class MatchSlot { NONE, PENDING, ACTIVE, RETIRED };
+  MatchSlot matched = MatchSlot::NONE;
+  uint8_t plaintext[MAX_PAYLOAD]{};
+  DecodedCommand decoded{};
+
+  auto try_context = [&](MatchSlot slot, const CryptoContext &ctx) -> bool {
+    if (!ctx.valid || ctx.command_count >= MAX_COMMANDS_PER_IV) {
+      return false;
+    }
+    uint8_t candidate_pt[MAX_PAYLOAD]{};
+    if (!aes_gcm_decrypt_verify_tag(this->aes_key_.data(), ctx.iv.data(),
+                                    ciphertext, candidate_pt, ct_len, wire_tag)) {
+      return false;
+    }
+    const DecodedCommand candidate_cmd = decode_lock_command(candidate_pt, ct_len);
+    if (candidate_cmd.type != CommandType::UNKNOWN) {
+      matched = slot;
+      std::memcpy(plaintext, candidate_pt, ct_len);
+      decoded = candidate_cmd;
+      return true;  // unambiguous match
+    }
+    if (matched == MatchSlot::NONE) {
+      matched = slot;
+      std::memcpy(plaintext, candidate_pt, ct_len);
+      decoded = candidate_cmd;
+    }
+    return false;
+  };
+
+  if (!try_context(MatchSlot::PENDING, this->pending_)) {
+    if (!try_context(MatchSlot::ACTIVE, this->active_)) {
+      try_context(MatchSlot::RETIRED, this->retired_);
+    }
+  }
+
+  if (matched == MatchSlot::NONE) {
+    // SwitchBot's wire tag is only 16 bits, so a failed tag check must
+    // immediately invalidate all live IVs rather than allowing repeated
+    // guesses against the same nonce.
+    ESP_LOGW(TAG, "GCM tag verification failed; resetting session");
+    this->reset();
+    return Action::AUTH_FAILED;
+  }
+
+  const bool uses_pending = matched == MatchSlot::PENDING;
+  const bool uses_active = matched == MatchSlot::ACTIVE;
+  const bool uses_retired = matched == MatchSlot::RETIRED;
 
   // After pending_ was promoted by a poll, retired_ is eligible for exactly
   // the next valid encrypted frame. Seeing the current generation first is a
@@ -129,37 +183,14 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
                            : uses_active ? this->active_
                                          : this->retired_;
 
-  const size_t ct_len = frame.size() - HEADER_LEN;
-  if (ct_len > MAX_PAYLOAD) {
-    ESP_LOGW(TAG, "Dropping frame with invalid payload length: %zu", ct_len);
-    if (uses_retired) {
-      this->retired_ = CryptoContext{};
-    }
-    return Action::NONE;
-  }
-
-  const uint8_t *ciphertext = reinterpret_cast<const uint8_t *>(frame.data() + HEADER_LEN);
-
-  uint8_t plaintext[MAX_PAYLOAD];
-  if (!this->xcrypt_(context.iv, ciphertext, ct_len, plaintext)) {
-    if (uses_retired) {
-      this->retired_ = CryptoContext{};
-    }
-    return Action::NONE;  // error already logged
-  }
-
   ESP_LOGD(TAG, "RX %s", hex_pretty(plaintext, ct_len).c_str());
 
-  this->command_ = decode_lock_command(plaintext, ct_len);
+  this->command_ = decoded;
 
   // Fast Unlock on Vision periodically rotates the IV while an action can
   // already be in flight under the predecessor: a credential UNLOCK, or a
-  // LOCK from the keypad's lock button (observed: Lock sent 0.7 s after an
-  // IV request, before the keypad switched). Admit one such action before or
-  // immediately after a state poll promotes pending_. LOCK only moves the
-  // door to the safe state, so it is no riskier than the late UNLOCK. This
-  // allowance is bounded only by protocol events: no wall-clock timeout is
-  // involved.
+  // LOCK from the keypad's lock button. Admit one such action before or
+  // immediately after a state poll promotes pending_.
   const bool uses_predecessor =
       uses_retired || (uses_active && this->pending_.valid);
   const bool has_known_unlock_method = unlock_method_index(this->command_.method) >= 0;
@@ -183,7 +214,7 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
 
   if (uses_predecessor && this->command_.type != CommandType::STATE_POLL) {
     // The first non-poll predecessor attempt always consumes the capability,
-    // even when its command or replay status makes the frame inadmissible.
+    // even when its command makes the frame inadmissible.
     const bool accept_late_action = is_late_action && context.late_action_allowed;
     context.late_action_allowed = false;
     if (!accept_late_action) {
@@ -211,36 +242,22 @@ LockSession::Action LockSession::process_frame(const std::string &frame) {
     return Action::NONE;
   }
 
-  // DOORBELL is deliberately left out of the replay filter: under a fixed
-  // session IV a second legitimate press in the same connection produces the
-  // exact same ciphertext, and dropping it would swallow real rings. Worst
-  // case for a replayed doorbell frame is a spurious chime; a repeated
-  // lock/unlock changes security state, so those actions are deduplicated.
-  if (this->command_.type == CommandType::LOCK || this->command_.type == CommandType::UNLOCK) {
-    // Deduplicate the decoded action for the whole lifetime of its IV. A
-    // different padding byte or payload length must not bypass the history.
-    // The original credential byte avoids conflating two IDs through the
-    // display-index heuristic. This is not authentication:
-    // CTR still permits an attacker to forge a previously unseen action.
-    if (this->is_replayed_action_(context, this->command_)) {
-      ESP_LOGW(TAG, "Dropping repeated action within session");
-      this->command_ = DecodedCommand{};
-      if (uses_retired) {
-        this->retired_ = CryptoContext{};
-      }
-      return Action::NONE;
-    }
-    this->record_action_(context, this->command_);
-    if (uses_predecessor) {
-      context.late_action_allowed = false;
-      ESP_LOGI(TAG, "Accepted one late action under predecessor IV");
-    }
+  if (uses_predecessor &&
+      (this->command_.type == CommandType::LOCK || this->command_.type == CommandType::UNLOCK)) {
+    context.late_action_allowed = false;
+    ESP_LOGI(TAG, "Accepted one late action under predecessor IV");
   }
 
   std::memcpy(this->plaintext_.data(), plaintext, ct_len);
   this->plaintext_size_ = ct_len;
+
+  // Snapshot the IV used to authenticate this command so the response uses the
+  // same IV (matching SwitchBot's GCM exchange), then increment the context's
+  // 12-byte IV big-endian by +1 so the accepted command can never be replayed.
   this->response_iv_ = context.iv;
   this->response_iv_valid_ = true;
+  increment_gcm_iv(context.iv);
+  ++context.command_count;
 
   if (uses_pending) {
     // Only a poll can race an older credential action. Any other supported
@@ -278,29 +295,35 @@ bool LockSession::is_iv_request_(const std::string &frame) const {
 
 size_t LockSession::encrypt_response(const FrameHeader &header, const uint8_t *plaintext,
                                      size_t length, uint8_t out[MAX_PACKET]) {
+  if (!this->has_key_) {
+    ESP_LOGE(TAG, "Cannot encrypt response: AES key not set");
+    return 0;
+  }
   if (length > MAX_PAYLOAD) {
     ESP_LOGE(TAG, "Response payload too large (%zu > %zu)", length, MAX_PAYLOAD);
     return 0;
   }
-  out[0] = 0x01;
-  out[1] = header.key_id;
-  out[2] = header.seq_a;
-  out[3] = header.seq_b;
-  if (!this->response_iv_valid_ ||
-      header.seq_a != this->response_iv_[0] ||
-      header.seq_b != this->response_iv_[1]) {
+  if (!this->response_iv_valid_) {
     ESP_LOGE(TAG, "Cannot encrypt response: no matching RX IV context");
     return 0;
   }
-  if (!this->xcrypt_(this->response_iv_, plaintext, length, out + HEADER_LEN)) {
+  out[0] = 0x01;
+  out[1] = header.key_id;
+  if (length == 0) {
+    out[2] = header.tag_a;
+    out[3] = header.tag_b;
+    this->response_iv_valid_ = false;
+    return HEADER_LEN;
+  }
+  uint8_t tag[16]{};
+  if (!aes_gcm_encrypt_raw_key(this->aes_key_.data(), this->response_iv_.data(),
+                               plaintext, out + HEADER_LEN, length, tag)) {
     return 0;
   }
+  out[2] = tag[0];
+  out[3] = tag[1];
+  this->response_iv_valid_ = false;
   return HEADER_LEN + length;
-}
-
-bool LockSession::xcrypt_(const std::array<uint8_t, AES_IV_SIZE> &iv,
-                          const uint8_t *input, size_t length, uint8_t *output) {
-  return aes_ctr_xcrypt(this->aes_key_, iv.data(), input, output, length);
 }
 
 void LockSession::ensure_pending_iv_() {
@@ -309,10 +332,12 @@ void LockSession::ensure_pending_iv_() {
   // negotiation and must receive the same IV. Replacing it here strands a
   // command already encrypted with the previously advertised IV (#19).
   if (this->pending_.valid) {
+    this->iv_response_[2] = GCM_MODE_BYTE;
     std::memcpy(this->iv_response_.data() + IV_RESPONSE_HEADER,
-                this->pending_.iv.data(), AES_IV_SIZE);
+                this->pending_.iv.data(), GCM_IV_SIZE);
+    std::memset(this->iv_response_.data() + IV_RESPONSE_PAD_OFFSET, 0, 4);
     ESP_LOGV(TAG, "Reusing pending IV: %s",
-             hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
+             hex_pretty(this->pending_.iv.data(), GCM_IV_SIZE).c_str());
     return;
   }
 
@@ -331,62 +356,31 @@ void LockSession::ensure_pending_iv_() {
 
   this->pending_ = CryptoContext{};
   auto fill_iv = [this]() {
-    for (size_t i = 0; i < AES_IV_SIZE; i += 4) {
+    for (size_t i = 0; i < GCM_IV_SIZE; i += 4) {
       const uint32_t value = esp_random();
       std::memcpy(this->pending_.iv.data() + i, &value, 4);
     }
   };
   fill_iv();
 
-  // seq_a/seq_b are the only generation selector carried on the wire. Avoid
-  // an ambiguous active/pending pair. Bound the retries so a broken RNG
-  // cannot stall the BLE task; the final bit flip still makes the pair unique.
+  // Avoid an identical active/pending IV pair even with a stuck RNG.
   size_t retries = 0;
-  while (this->active_.valid && this->pending_.iv[0] == this->active_.iv[0] &&
-         this->pending_.iv[1] == this->active_.iv[1] && retries++ < 4) {
+  while (this->active_.valid && this->pending_.iv == this->active_.iv && retries++ < 4) {
     fill_iv();
   }
-  if (this->active_.valid && this->pending_.iv[0] == this->active_.iv[0] &&
-      this->pending_.iv[1] == this->active_.iv[1]) {
-    this->pending_.iv[1] ^= 0x01;
+  if (this->active_.valid && this->pending_.iv == this->active_.iv) {
+    this->pending_.iv[GCM_IV_SIZE - 1] ^= 0x01;
   }
   this->pending_.valid = true;
+  this->iv_response_[0] = 0x01;
+  this->iv_response_[1] = 0x00;
+  this->iv_response_[2] = GCM_MODE_BYTE;
+  this->iv_response_[3] = 0x00;
   std::memcpy(this->iv_response_.data() + IV_RESPONSE_HEADER,
-              this->pending_.iv.data(), AES_IV_SIZE);
+              this->pending_.iv.data(), GCM_IV_SIZE);
+  std::memset(this->iv_response_.data() + IV_RESPONSE_PAD_OFFSET, 0, 4);
   ESP_LOGV(TAG, "Pending IV: %s",
-           hex_pretty(this->pending_.iv.data(), AES_IV_SIZE).c_str());
-}
-
-bool LockSession::is_replayed_action_(const CryptoContext &context,
-                                      const DecodedCommand &command) const {
-  if (command.type == CommandType::LOCK) {
-    return context.lock_seen;
-  }
-  const int method = unlock_method_index(command.method);
-  if (command.type != CommandType::UNLOCK || method < 0) {
-    return false;
-  }
-  const size_t index = command.credential_wire_index;
-  return (context.unlock_history[method][index / 8] & (1u << (index % 8))) != 0;
-}
-
-void LockSession::record_action_(CryptoContext &context, const DecodedCommand &command) {
-  if (command.type == CommandType::LOCK) {
-    context.lock_seen = true;
-    return;
-  }
-  const int method = unlock_method_index(command.method);
-  if (command.type != CommandType::UNLOCK || method < 0) {
-    return;
-  }
-  const size_t index = command.credential_wire_index;
-  context.unlock_history[method][index / 8] |= static_cast<uint8_t>(1u << (index % 8));
-}
-
-bool LockSession::seq_matches_(const CryptoContext &context,
-                               const FrameHeader &header) const {
-  return context.valid && header.seq_a == context.iv[0] &&
-         header.seq_b == context.iv[1];
+           hex_pretty(this->pending_.iv.data(), GCM_IV_SIZE).c_str());
 }
 
 }  // namespace switchbot_keypad_bridge

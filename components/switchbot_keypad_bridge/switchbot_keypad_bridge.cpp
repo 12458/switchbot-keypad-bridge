@@ -7,7 +7,6 @@
 
 #include <esp_mac.h>
 #include <esp_random.h>
-#include <psa/crypto.h>
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -40,8 +39,6 @@ constexpr uint8_t RESPONSE_UNLOCK[5] = {0x98, 0x08, 0x7F, 0x7F, 0x00};
 constexpr uint8_t STATE_PAYLOAD_TAIL[13] = {0x08, 0x08, 0x41, 0x00, 0x00, 0x00, 0x00,
                                             0x80, 0xF2, 0xFB, 0x00, 0x00, 0x00};
 
-constexpr size_t AES_KEY_SIZE = 16;
-
 // Battery advert scan: one short active window per interval.
 constexpr uint32_t BATTERY_SCAN_DURATION_MS = 5000;
 constexpr uint32_t BATTERY_SCAN_RETRY_MS    = 30000;
@@ -50,6 +47,11 @@ constexpr uint32_t BATTERY_SCAN_RETRY_MS    = 30000;
 // while unlinked so the keypad can be put into pairing mode at leisure.
 constexpr uint32_t PAIR_FIRST_ATTEMPT_MS = 8000;
 constexpr uint32_t PAIR_RETRY_MS         = 60000;
+
+// Exponential backoff after GCM tag verification failures (2s -> 4s -> ... -> 60s).
+constexpr uint32_t AUTH_BACKOFF_BASE_MS  = 2000;
+constexpr uint32_t AUTH_BACKOFF_MAX_MS   = 60000;
+constexpr uint8_t  AUTH_BACKOFF_MAX_SHIFT = 5;
 
 }  // namespace
 
@@ -118,8 +120,13 @@ class SwitchbotKeypadBridge::BatteryScanCallbacks : public NimBLEScanCallbacks {
 
 bool SwitchbotKeypadBridge::admit_connection_(NimBLEServer *server, const NimBLEConnInfo &info) {
   // Only the paired keypad. A determined attacker can spoof an address, so
-  // this stops casual attempts only; the IV rules in LockSession do the rest.
+  // this stops casual attempts only; GCM tag verification and backoff do the rest.
   const std::string peer = upper_mac(info.getIdAddress().toString());
+  if (this->auth_backoff_active_.load(std::memory_order_acquire)) {
+    ESP_LOGW(TAG, "Refusing connection from %s (auth backoff active)", peer.c_str());
+    server->disconnect(info);
+    return false;
+  }
   const bool known_peer = peer == upper_mac(this->keypad_mac_);
   uint16_t expected = NO_CONNECTION;
   const bool free_slot =
@@ -143,6 +150,45 @@ bool SwitchbotKeypadBridge::is_admitted_(const NimBLEConnInfo &info) const {
 void SwitchbotKeypadBridge::release_connection_(const NimBLEConnInfo &info) {
   uint16_t expected = info.getConnHandle();
   this->admitted_conn_.compare_exchange_strong(expected, NO_CONNECTION);
+}
+
+void SwitchbotKeypadBridge::disconnect_admitted_() {
+  const uint16_t handle = this->admitted_conn_.load();
+  if (this->server_ != nullptr && handle != NO_CONNECTION) {
+    this->server_->disconnect(handle);
+  }
+}
+
+void SwitchbotKeypadBridge::handle_auth_failure_() {
+  if (this->auth_failure_streak_ < 0xFF) {
+    ++this->auth_failure_streak_;
+  }
+  const uint8_t shift =
+      (this->auth_failure_streak_ > 1)
+          ? static_cast<uint8_t>((this->auth_failure_streak_ - 1) > AUTH_BACKOFF_MAX_SHIFT
+                                     ? AUTH_BACKOFF_MAX_SHIFT
+                                     : (this->auth_failure_streak_ - 1))
+          : 0;
+  uint32_t backoff_ms = AUTH_BACKOFF_BASE_MS << shift;
+  if (backoff_ms > AUTH_BACKOFF_MAX_MS) {
+    backoff_ms = AUTH_BACKOFF_MAX_MS;
+  }
+  this->auth_backoff_until_ = millis() + backoff_ms;
+  this->auth_backoff_active_.store(true, std::memory_order_release);
+  this->iv_expire_pending_ = false;
+  ESP_LOGW(TAG, "GCM authentication failed (streak=%u); disconnecting peer and backing off %us",
+           static_cast<unsigned>(this->auth_failure_streak_),
+           static_cast<unsigned>(backoff_ms / 1000));
+  this->disconnect_admitted_();
+}
+
+void SwitchbotKeypadBridge::update_auth_backoff_() {
+  if (!this->auth_backoff_active_.load(std::memory_order_acquire) ||
+      static_cast<int32_t>(millis() - this->auth_backoff_until_) < 0) {
+    return;
+  }
+  this->auth_backoff_active_.store(false, std::memory_order_release);
+  ESP_LOGI(TAG, "Auth failure backoff elapsed");
 }
 
 void SwitchbotKeypadBridge::sync_expected_slot_(KeypadFamily family, bool known) {
@@ -224,7 +270,8 @@ void SwitchbotKeypadBridge::setup() {
   this->battery_scan_callbacks_ = new BatteryScanCallbacks(this);
   this->next_battery_scan_at_ = millis() + BATTERY_SCAN_RETRY_MS;
 
-  if (!this->prepare_keys_() || !this->prepare_ble_()) {
+  this->session_.set_aes_key(this->shared_key_);
+  if (!this->prepare_ble_()) {
     this->mark_failed();
     return;
   }
@@ -241,6 +288,7 @@ void SwitchbotKeypadBridge::loop() {
   this->apply_pending_pairing_();
   this->maybe_start_pairing_();
   this->update_rearm_timer_();
+  this->update_auth_backoff_();
   this->update_iv_expiry_();
 
   // Drain the RX queue. Swapping the vector out keeps the critical section
@@ -370,13 +418,12 @@ void SwitchbotKeypadBridge::poll_pairing_() {
 void SwitchbotKeypadBridge::reset_pairing() {
   ESP_LOGI(TAG, "Resetting the keypad link — rotating the shared key and re-linking");
 
-  // Rotate the key and swap it into the live crypto slot: the previously
-  // linked keypad can no longer command the bridge, with no reboot needed.
+  // Rotate the key and update the live session: the previously linked keypad
+  // can no longer command the bridge, with no reboot needed.
   this->create_shared_key_();
-  if (!this->import_aes_key_()) {
-    ESP_LOGE(TAG, "Key rotation failed — reset aborted");
-    return;
-  }
+  this->session_.set_aes_key(this->shared_key_);
+  this->auth_failure_streak_ = 0;
+  this->auth_backoff_active_.store(false, std::memory_order_release);
 
   // Stop an in-flight battery scan window: the pairing job's blocking scans
   // share the NimBLE scan singleton and must not race it.
@@ -448,40 +495,6 @@ void SwitchbotKeypadBridge::create_shared_key_() {
   global_preferences->sync();
 }
 
-bool SwitchbotKeypadBridge::import_aes_key_() {
-  // Drop any previously imported handle so the slot can be re-keyed in
-  // place — reset_pairing() rotates the key without rebooting.
-  if (this->aes_key_handle_ != PSA_KEY_ID_NULL) {
-    psa_destroy_key(this->aes_key_handle_);
-    this->aes_key_handle_ = PSA_KEY_ID_NULL;
-  }
-
-  psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
-  psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_ENCRYPT);
-  psa_set_key_algorithm(&attrs, PSA_ALG_CTR);
-  psa_set_key_type(&attrs, PSA_KEY_TYPE_AES);
-  psa_set_key_bits(&attrs, 128);
-  psa_status_t status = psa_import_key(&attrs, this->shared_key_.data(), AES_KEY_SIZE,
-                                       &this->aes_key_handle_);
-  psa_reset_key_attributes(&attrs);
-
-  if (status != PSA_SUCCESS) {
-    ESP_LOGE(TAG, "AES key import failed (%d)", static_cast<int>(status));
-    return false;
-  }
-  this->session_.set_aes_key(this->aes_key_handle_);
-  return true;
-}
-
-bool SwitchbotKeypadBridge::prepare_keys_() {
-  psa_status_t status = psa_crypto_init();
-  if (status != PSA_SUCCESS) {
-    ESP_LOGE(TAG, "PSA Crypto init failed (%d)", static_cast<int>(status));
-    return false;
-  }
-  return this->import_aes_key_();
-}
-
 bool SwitchbotKeypadBridge::prepare_ble_() {
   // Spoof a SwitchBot-OUI BLE address: keep the chip-unique tail, replace
   // the leading three bytes. The Vision keypad filters scan results on this
@@ -528,12 +541,19 @@ bool SwitchbotKeypadBridge::prepare_ble_() {
 // ---------------------------------------------------------------------------
 
 void SwitchbotKeypadBridge::on_rx_frame_(const std::string &frame) {
+  if (this->auth_backoff_active_.load(std::memory_order_acquire)) {
+    return;
+  }
   switch (this->session_.process_frame(frame)) {
     case LockSession::Action::SEND_IV:
       this->notify_(this->session_.iv_response(), this->session_.iv_response_size());
       return;
     case LockSession::Action::COMMAND:
+      this->auth_failure_streak_ = 0;
       this->handle_command_(this->session_.header(), this->session_.command());
+      return;
+    case LockSession::Action::AUTH_FAILED:
+      this->handle_auth_failure_();
       return;
     case LockSession::Action::NONE:
     default:
@@ -613,7 +633,7 @@ void SwitchbotKeypadBridge::handle_state_poll_(const FrameHeader &header) {
 // ---------------------------------------------------------------------------
 
 void SwitchbotKeypadBridge::send_ack_(const FrameHeader &header) {
-  const uint8_t ack[LockSession::HEADER_LEN] = {0x01, header.key_id, header.seq_a, header.seq_b};
+  const uint8_t ack[LockSession::HEADER_LEN] = {0x01, header.key_id, header.tag_a, header.tag_b};
   ESP_LOGV(TAG, "TX keypad ack %s",
            hex_pretty(ack, sizeof(ack)).c_str());
   this->notify_(ack, sizeof(ack));

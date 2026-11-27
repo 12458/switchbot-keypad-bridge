@@ -1,15 +1,11 @@
 #pragma once
 
 // Encrypted-session state machine for the emulated SwitchBot Lock: token-slot
-// learning, IV negotiation, frame validation, AES-CTR transport crypto and
-// action deduplication. CTR does not authenticate messages; this layer cannot
-// prevent a forged, previously unseen action. Bytes in, decoded commands out —
-// no NimBLE and no ESPHome entities, so the entire validation pipeline lives
-// in one reviewable place.
-// The bridge owns the transport (BLE notify) and the business logic (lock
-// state, entity publishing) on top of it.
-
-#include <psa/crypto.h>
+// learning, IV negotiation, frame validation, and AES-128-GCM transport crypto
+// (post-CVE-2026-8374). Bytes in, decoded commands out — no NimBLE and no
+// ESPHome entities, so the entire validation pipeline lives in one reviewable
+// place. The bridge owns the transport (BLE notify, disconnect/backoff on auth
+// failure) and the business logic (lock state, entity publishing) on top of it.
 
 #include <array>
 #include <cstddef>
@@ -21,39 +17,45 @@
 namespace esphome {
 namespace switchbot_keypad_bridge {
 
-// 4-byte transport header echoed back on every encrypted exchange.
+// 4-byte transport header carried on every encrypted exchange. Under SwitchBot
+// AES-128-GCM, bytes 2..3 carry the first two bytes of the 16-byte GCM tag.
 struct FrameHeader {
   uint8_t key_id;
-  uint8_t seq_a;
-  uint8_t seq_b;
+  uint8_t tag_a;
+  uint8_t tag_b;
 };
 
 class LockSession {
  public:
-  static constexpr size_t HEADER_LEN = 4;   // [0x57|0x01, key_id, seq_a, seq_b]
+  static constexpr size_t HEADER_LEN = 4;   // [0x57|0x01, key_id, tag_a, tag_b]
   static constexpr size_t MAX_PAYLOAD = 32;
   static constexpr size_t MAX_PACKET = HEADER_LEN + MAX_PAYLOAD;
+  static constexpr size_t AES_KEY_SIZE = 16;
+  static constexpr size_t GCM_IV_SIZE = 12;
+  static constexpr uint8_t GCM_MODE_BYTE = 0x01;
 
   // Outcome of feeding one received frame into the session.
   enum class Action : uint8_t {
-    NONE,     // frame dropped — the reason has been logged
-    SEND_IV,  // IV request handled: notify iv_response()
-    COMMAND,  // decrypted and decoded: header() / command() are valid
+    NONE,         // frame dropped — the reason has been logged
+    SEND_IV,      // IV request handled: notify iv_response()
+    COMMAND,      // authenticated, decrypted and decoded: header()/command() valid
+    AUTH_FAILED,  // GCM tag verification failed; session reset, caller should disconnect
   };
 
-  // (Re-)point the session at an imported PSA AES-CTR key. The bridge owns
-  // key generation, NVS persistence and PSA import (including reset-pairing
-  // rotation); the session only uses the handle.
-  void set_aes_key(psa_key_id_t key) { this->aes_key_ = key; }
+  // Point the session at the 16-byte AES-128 shared key. The bridge owns key
+  // generation and NVS persistence (including reset-pairing rotation).
+  void set_aes_key(const std::array<uint8_t, AES_KEY_SIZE> &key) {
+    this->aes_key_ = key;
+    this->has_key_ = true;
+  }
 
-  // Drop the crypto session state. Used when the shared key changes or the
-  // pairing is reset; ordinary BLE reconnects may continue the same SwitchBot
-  // session and must keep the IV alive.
+  // Drop the crypto session state. Used when the shared key changes, on pairing
+  // reset, on IV expiry, or on GCM tag verification failure.
   void reset();
 
-  // Clear transient decoded-frame state while preserving active/pending IVs
-  // and their action histories. A transport boundary does revoke the one-shot
-  // Fast Unlock overlap, which is valid only within one BLE connection.
+  // Clear transient decoded-frame state while preserving active/pending IVs.
+  // A transport boundary revokes the one-shot Fast Unlock overlap, which is
+  // valid only within one BLE connection.
   void reset_transport();
 
   // Forget the learned token slot as well (pairing reset only).
@@ -66,8 +68,8 @@ class LockSession {
   // keypad's live IV.
   void set_expected_slot(uint8_t slot) { this->expected_slot_ = slot; }
 
-  // Validate, decrypt and decode one received frame. On COMMAND the decoded
-  // result is available via header()/command() until the next call.
+  // Validate, authenticate, decrypt and decode one received frame. On COMMAND
+  // the decoded result is available via header()/command() until the next call.
   Action process_frame(const std::string &frame);
 
   // Valid after process_frame() returned COMMAND.
@@ -77,31 +79,26 @@ class LockSession {
   size_t plaintext_size() const { return this->plaintext_size_; }
 
   // The 20-byte session-IV response to notify after SEND_IV:
-  // [0x01, 0x00, 0x00, 0x00, IV(16)]. The trailing 16 bytes are the pending
-  // AES-CTR IV; it becomes active when the first frame using it arrives.
+  // [0x01, 0x00, 0x01, 0x00, IV(12), 0x00, 0x00, 0x00, 0x00].
+  // Byte 2 = 0x01 selects AES-128-GCM; bytes 4..15 are the initial 12-byte IV.
   const uint8_t *iv_response() const { return this->iv_response_.data(); }
   size_t iv_response_size() const { return this->iv_response_.size(); }
 
   // Encrypt `plaintext` into a notify-ready packet
-  // [0x01, key_id, seq_a, seq_b, ciphertext…] written to `out` (which must
+  // [0x01, key_id, tag[0], tag[1], ciphertext…] written to `out` (which must
   // hold MAX_PACKET bytes). Returns the packet length, 0 on failure (logged).
   size_t encrypt_response(const FrameHeader &header, const uint8_t *plaintext,
                           size_t length, uint8_t out[MAX_PACKET]);
 
  private:
-  static constexpr size_t AES_IV_SIZE = 16;
-  static constexpr size_t CREDENTIAL_INDEX_COUNT = 256;
-  static constexpr size_t UNLOCK_HISTORY_BYTES = CREDENTIAL_INDEX_COUNT / 8;
+  static constexpr uint32_t MAX_COMMANDS_PER_IV = 1024;
 
   bool is_iv_request_(const std::string &frame) const;
   void ensure_pending_iv_();
   void clear_transient_();
 
-  // AES-CTR is symmetric, so a single primitive covers both directions.
-  bool xcrypt_(const std::array<uint8_t, AES_IV_SIZE> &iv, const uint8_t *input,
-               size_t length, uint8_t *output);
-
-  psa_key_id_t aes_key_{PSA_KEY_ID_NULL};
+  std::array<uint8_t, AES_KEY_SIZE> aes_key_{};
+  bool has_key_{false};
 
   // Token-slot key_id the keypad uses post-pairing. Auto-learned from the
   // IV-request frame the keypad sends when it starts a logical session
@@ -110,27 +107,18 @@ class LockSession {
   uint8_t slot_id_{0x00};
   uint8_t expected_slot_{0x00};
 
-  // An IV and its action history form one logical crypto generation. A new IV
-  // remains pending until the keypad proves it switched by sending a frame
-  // whose seq bytes match it. Keeping the previous generation alive during
-  // that hand-off lets us answer an already-in-flight state poll without
-  // reopening old lock/unlock actions.
+  // A 12-byte GCM IV and its monotonic command counter form one logical crypto
+  // generation. Each accepted encrypted command increments `iv` by +1
+  // (big-endian), so previously accepted frames cannot be replayed. A new IV
+  // remains pending until the keypad proves it switched by authenticating a
+  // frame under it.
   struct CryptoContext {
-    std::array<uint8_t, AES_IV_SIZE> iv{};
-    // One bit per supported method + wire credential index, plus LOCK.
-    // Retain every accepted action until this IV is discarded: there is no
-    // eviction or heap growth, and ignored payload bytes cannot create a new
-    // identity for the same method and credential.
-    std::array<std::array<uint8_t, UNLOCK_HISTORY_BYTES>, UNLOCK_METHOD_COUNT> unlock_history{};
-    bool lock_seen{false};
+    std::array<uint8_t, GCM_IV_SIZE> iv{};
+    uint32_t command_count{0};
     bool late_action_allowed{false};
     bool handoff_poll_seen{false};
     bool valid{false};
   };
-
-  bool is_replayed_action_(const CryptoContext &context, const DecodedCommand &command) const;
-  void record_action_(CryptoContext &context, const DecodedCommand &command);
-  bool seq_matches_(const CryptoContext &context, const FrameHeader &header) const;
 
   CryptoContext active_{};
   CryptoContext pending_{};
@@ -140,12 +128,11 @@ class LockSession {
   // coexist.
   CryptoContext retired_{};
 
-  std::array<uint8_t, 20> iv_response_{0x01, 0x00, 0x00, 0x00};
+  std::array<uint8_t, 20> iv_response_{0x01, 0x00, GCM_MODE_BYTE, 0x00};
 
-  // Exact IV used to decrypt the most recent COMMAND. Responses must use the
-  // same generation, especially for a late state poll under active_ while a
-  // newer pending_ IV has already been advertised.
-  std::array<uint8_t, AES_IV_SIZE> response_iv_{};
+  // Exact IV used to authenticate the most recent COMMAND (before incrementing
+  // the context's IV for the next command). Consumed once by encrypt_response().
+  std::array<uint8_t, GCM_IV_SIZE> response_iv_{};
   bool response_iv_valid_{false};
 
   FrameHeader header_{};

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <psa/crypto.h>
-
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -119,11 +117,7 @@ class SwitchbotKeypadBridge : public Component {
   // Generates a fresh AES-128 session key into shared_key_ and persists it
   // to NVS — the one place keys are created (first boot and reset_pairing()).
   void create_shared_key_();
-  // (Re-)imports shared_key_ into the PSA crypto slot, replacing any handle
-  // imported earlier. Lets reset_pairing() re-key the live session without a reboot.
-  bool import_aes_key_();
 
-  bool prepare_keys_();
   bool prepare_ble_();
 
   // ----- BLE write handling --------------------------------------------------
@@ -183,6 +177,15 @@ class SwitchbotKeypadBridge : public Component {
   bool admit_connection_(NimBLEServer *server, const NimBLEConnInfo &info);
   bool is_admitted_(const NimBLEConnInfo &info) const;
   void release_connection_(const NimBLEConnInfo &info);
+  void disconnect_admitted_();
+
+  // Exponential backoff after a GCM tag verification failure so SwitchBot's
+  // 16-bit wire tag cannot be brute-forced across rapid reconnects.
+  std::atomic<bool> auth_backoff_active_{false};
+  uint32_t auth_backoff_until_{0};
+  uint8_t auth_failure_streak_{0};
+  void handle_auth_failure_();
+  void update_auth_backoff_();
 
   // After the keypad disconnects its IV is dropped once this much time has
   // passed with no reconnect: the keypad asks for a fresh IV on every
@@ -246,9 +249,6 @@ class SwitchbotKeypadBridge : public Component {
 
   // ----- Runtime state -------------------------------------------------------
 
-  // PSA AES-CTR key handle. Imported once at setup so the per-frame crypto
-  // path does not pay the cost (or risk the failure) of re-importing it.
-  psa_key_id_t aes_key_handle_{PSA_KEY_ID_NULL};
   KeypadState keypad_state_{};
 
   // Keypad encrypted-session state (token slot, IV, anti-replay, transport

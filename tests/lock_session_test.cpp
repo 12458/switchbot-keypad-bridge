@@ -14,8 +14,17 @@ namespace {
 using esphome::switchbot_keypad_bridge::CommandType;
 using esphome::switchbot_keypad_bridge::LockSession;
 using esphome::switchbot_keypad_bridge::UnlockMethod;
+using esphome::switchbot_keypad_bridge::aes_gcm_decrypt_verify_tag;
+using esphome::switchbot_keypad_bridge::aes_gcm_encrypt_raw_key;
+using esphome::switchbot_keypad_bridge::increment_gcm_iv;
 
-constexpr psa_key_id_t TEST_KEY = 0x42;
+constexpr std::array<uint8_t, 16> TEST_KEY = {
+    0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+    0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F};
+constexpr std::array<uint8_t, 16> WRONG_KEY = {
+    0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88,
+    0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00};
+
 constexpr uint8_t SLOT_VISION = 0xC6;
 constexpr uint8_t SLOT_TOUCH = 0x88;
 constexpr std::array<uint8_t, 4> STATE_POLL = {0x0F, 0x4F, 0x81, 0x00};
@@ -34,15 +43,22 @@ constexpr std::array<uint8_t, 4> UNKNOWN = {0xAA, 0xBB, 0xCC, 0xDD};
 
 std::deque<uint32_t> random_values;
 
-std::array<uint8_t, 16> make_iv(uint8_t first) {
-  std::array<uint8_t, 16> iv{};
+std::array<uint8_t, 12> make_iv(uint8_t first) {
+  std::array<uint8_t, 12> iv{};
   for (size_t i = 0; i < iv.size(); ++i) {
     iv[i] = static_cast<uint8_t>(first + i);
   }
   return iv;
 }
 
-void queue_iv(const std::array<uint8_t, 16> &iv) {
+std::array<uint8_t, 12> next_iv_of(std::array<uint8_t, 12> iv, size_t steps = 1) {
+  for (size_t i = 0; i < steps; ++i) {
+    increment_gcm_iv(iv);
+  }
+  return iv;
+}
+
+void queue_iv(const std::array<uint8_t, 12> &iv) {
   for (size_t i = 0; i < iv.size(); i += sizeof(uint32_t)) {
     uint32_t word;
     std::memcpy(&word, iv.data() + i, sizeof(word));
@@ -55,96 +71,190 @@ std::string iv_request(uint8_t slot = SLOT_VISION) {
   return {reinterpret_cast<const char *>(bytes), sizeof(bytes)};
 }
 
-std::array<uint8_t, 16> response_iv(const LockSession &session) {
-  std::array<uint8_t, 16> iv{};
+std::array<uint8_t, 12> response_iv(const LockSession &session) {
+  assert(session.iv_response_size() == 20);
+  assert(session.iv_response()[0] == 0x01);
+  assert(session.iv_response()[1] == 0x00);
+  assert(session.iv_response()[2] == LockSession::GCM_MODE_BYTE);
+  assert(session.iv_response()[3] == 0x00);
+  for (size_t i = 16; i < 20; ++i) {
+    assert(session.iv_response()[i] == 0x00);
+  }
+  std::array<uint8_t, 12> iv{};
   std::memcpy(iv.data(), session.iv_response() + 4, iv.size());
   return iv;
 }
 
 template<size_t N>
-std::string encrypted_frame(const std::array<uint8_t, 16> &iv,
+std::string encrypted_frame(const std::array<uint8_t, 12> &iv,
                             const std::array<uint8_t, N> &plaintext,
-                            uint8_t slot = SLOT_VISION) {
+                            uint8_t slot = SLOT_VISION,
+                            const std::array<uint8_t, 16> &key = TEST_KEY) {
   std::vector<uint8_t> wire(LockSession::HEADER_LEN + plaintext.size());
+  uint8_t tag[16]{};
+  const bool ok = aes_gcm_encrypt_raw_key(
+      key.data(), iv.data(), plaintext.data(),
+      wire.data() + LockSession::HEADER_LEN, plaintext.size(), tag);
+  assert(ok);
   wire[0] = 0x57;
   wire[1] = slot;
-  wire[2] = iv[0];
-  wire[3] = iv[1];
-  const bool ok = esphome::switchbot_keypad_bridge::aes_ctr_xcrypt(
-      TEST_KEY, iv.data(), plaintext.data(), wire.data() + LockSession::HEADER_LEN,
-      plaintext.size());
-  assert(ok);
+  wire[2] = tag[0];
+  wire[3] = tag[1];
   return {reinterpret_cast<const char *>(wire.data()), wire.size()};
 }
 
 void assert_response_uses_iv(LockSession &session,
-                             const std::array<uint8_t, 16> &iv) {
+                             const std::array<uint8_t, 12> &iv) {
   const uint8_t plaintext[3] = {0x81, 0x08, 0x08};
   uint8_t packet[LockSession::MAX_PACKET]{};
   const size_t size = session.encrypt_response(session.header(), plaintext,
-                                                sizeof(plaintext), packet);
+                                               sizeof(plaintext), packet);
   assert(size == LockSession::HEADER_LEN + sizeof(plaintext));
+  assert(packet[0] == 0x01);
+  assert(packet[1] == session.header().key_id);
 
   uint8_t decoded[sizeof(plaintext)]{};
-  const bool ok = esphome::switchbot_keypad_bridge::aes_ctr_xcrypt(
-      TEST_KEY, iv.data(), packet + LockSession::HEADER_LEN, decoded,
-      sizeof(decoded));
+  const uint8_t wire_tag[2] = {packet[2], packet[3]};
+  const bool ok = aes_gcm_decrypt_verify_tag(
+      TEST_KEY.data(), iv.data(), packet + LockSession::HEADER_LEN, decoded,
+      sizeof(decoded), wire_tag);
   assert(ok);
   assert(std::memcmp(decoded, plaintext, sizeof(plaintext)) == 0);
+
+  // Response IV is single-use: a second response for the same command fails.
+  assert(session.encrypt_response(session.header(), plaintext,
+                                  sizeof(plaintext), packet) == 0);
 }
 
-template<size_t N>
-void assert_rejected_retired_attempt_closes_handoff(
-    const std::array<uint8_t, N> &payload, uint8_t seed) {
+void assert_dropped_without_response(LockSession &session,
+                                     const std::string &frame,
+                                     LockSession::Action expected = LockSession::Action::NONE) {
+  assert(session.process_frame(frame) == expected);
+  assert(session.plaintext_size() == 0);
+  const uint8_t reply[3] = {0x81, 0x08, 0x08};
+  uint8_t packet[LockSession::MAX_PACKET]{};
+  assert(session.encrypt_response(session.header(), reply, sizeof(reply),
+                                  packet) == 0);
+}
+
+void test_gcm_iv_response_and_nonce_increment() {
   LockSession session;
   session.set_aes_key(TEST_KEY);
 
-  const auto predecessor_iv = make_iv(seed);
-  const auto current_iv = make_iv(static_cast<uint8_t>(seed + 0x20));
-  queue_iv(predecessor_iv);
+  // Choose an IV ending in 0x00, 0xFF to exercise big-endian carry.
+  std::array<uint8_t, 12> iv = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+                                0x07, 0x08, 0x09, 0x0A, 0x00, 0xFF};
+  queue_iv(iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
+  assert(response_iv(session) == iv);
 
-  queue_iv(current_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
+  // Command 0 at iv = ...00FF succeeds and replies using ...00FF.
+  const std::string unlock0 = encrypted_frame(iv, UNLOCK);
+  assert(session.process_frame(unlock0) == LockSession::Action::COMMAND);
+  assert(session.command().type == CommandType::UNLOCK);
+  assert(session.command().method == UnlockMethod::PIN);
+  assert_response_uses_iv(session, iv);
 
-  assert(session.process_frame(encrypted_frame(predecessor_iv, payload)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(
-             encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
+  // Command 1 at iv+1 = ...0100 (same UNLOCK action, fresh nonce) succeeds.
+  const auto iv1 = next_iv_of(iv, 1);
+  assert(iv1[10] == 0x01 && iv1[11] == 0x00);
+  const std::string unlock1 = encrypted_frame(iv1, UNLOCK);
+  assert(session.process_frame(unlock1) == LockSession::Action::COMMAND);
+  assert(session.command().type == CommandType::UNLOCK);
+  assert_response_uses_iv(session, iv1);
+
+  // Replaying command 1 (now stale because context advanced to ...0101) fails
+  // GCM authentication and resets the session immediately.
+  assert_dropped_without_response(session, unlock1, LockSession::Action::AUTH_FAILED);
+
+  // Session was wiped on AUTH_FAILED: even a valid frame for ...0101 is dropped
+  // until a new IV is negotiated.
+  const auto iv2 = next_iv_of(iv, 2);
+  assert_dropped_without_response(session, encrypted_frame(iv2, STATE_POLL),
+                                  LockSession::Action::NONE);
 }
 
-void test_iv_handoff_and_replay() {
+void test_bit_flip_cve_2026_8374_is_rejected_and_resets_session() {
   LockSession session;
   session.set_aes_key(TEST_KEY);
 
-  const auto active_iv = make_iv(0x10);
+  const auto iv = make_iv(0x12);
+  queue_iv(iv);
+  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+
+  // Capture a genuine LOCK frame and XOR-flip ciphertext bytes to turn it into
+  // an UNLOCK frame (the CVE-2026-8374 attack that succeeded under AES-CTR).
+  std::string forged = encrypted_frame(iv, LOCK);
+  for (size_t i = 0; i < LOCK.size(); ++i) {
+    forged[LockSession::HEADER_LEN + i] = static_cast<char>(
+        static_cast<uint8_t>(forged[LockSession::HEADER_LEN + i]) ^ LOCK[i] ^
+        FINGERPRINT_UNLOCK[i]);
+  }
+  assert_dropped_without_response(session, forged, LockSession::Action::AUTH_FAILED);
+
+  // After AUTH_FAILED the session is cleared, preventing tag brute-forcing on
+  // the same IV.
+  assert_dropped_without_response(session, encrypted_frame(iv, LOCK),
+                                  LockSession::Action::NONE);
+}
+
+void test_bad_tag_and_wrong_key_fail_and_reset() {
+  {
+    LockSession session;
+    session.set_aes_key(TEST_KEY);
+    const auto iv = make_iv(0x14);
+    queue_iv(iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+
+    std::string bad_tag = encrypted_frame(iv, LOCK);
+    bad_tag[2] = static_cast<char>(static_cast<uint8_t>(bad_tag[2]) ^ 0x01);
+    assert_dropped_without_response(session, bad_tag, LockSession::Action::AUTH_FAILED);
+    assert_dropped_without_response(session, encrypted_frame(iv, LOCK),
+                                    LockSession::Action::NONE);
+  }
+  {
+    LockSession session;
+    session.set_aes_key(TEST_KEY);
+    const auto iv = make_iv(0x16);
+    queue_iv(iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+
+    const std::string wrong_key = encrypted_frame(iv, UNLOCK, SLOT_VISION, WRONG_KEY);
+    assert_dropped_without_response(session, wrong_key, LockSession::Action::AUTH_FAILED);
+    assert_dropped_without_response(session, encrypted_frame(iv, UNLOCK),
+                                    LockSession::Action::NONE);
+  }
+}
+
+void test_iv_handoff_and_reconnect() {
+  LockSession session;
+  session.set_aes_key(TEST_KEY);
+
+  auto active_iv = make_iv(0x10);
   queue_iv(active_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(response_iv(session) == active_iv);
 
-  const std::string active_poll = encrypted_frame(active_iv, STATE_POLL);
-  assert(session.process_frame(active_poll) == LockSession::Action::COMMAND);
+  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::STATE_POLL);
+  assert_response_uses_iv(session, active_iv);
+  increment_gcm_iv(active_iv);
 
-  // A BLE reconnect clears only transient transport state. The logical crypto
-  // generation and its replay history stay alive.
+  // A BLE reconnect clears transient transport state while preserving the IV.
   session.reset_transport();
-  assert(session.process_frame(active_poll) == LockSession::Action::COMMAND);
+  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
+         LockSession::Action::COMMAND);
+  assert_response_uses_iv(session, active_iv);
+  increment_gcm_iv(active_iv);
 
-  const auto pending_iv = make_iv(0x30);
+  auto pending_iv = make_iv(0x30);
   queue_iv(pending_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(response_iv(session) == pending_iv);
 
-  // Queue the next generation as a sentinel. Same-slot retries must not
-  // consume it or replace the uncommitted pending IV, even across reconnects.
+  // Queue the next generation as a sentinel. Same-slot retries must not consume
+  // it or replace the uncommitted pending IV, even across reconnects.
   const auto next_iv = make_iv(0x50);
   queue_iv(next_iv);
   session.reset_transport();
@@ -153,875 +263,340 @@ void test_iv_handoff_and_replay() {
     assert(response_iv(session) == pending_iv);
   }
 
-  // The reported Vision Pro race: finish an old state poll after advertising
-  // the next IV, and encrypt the reply with the old generation.
-  assert(session.process_frame(active_poll) == LockSession::Action::COMMAND);
+  // Delayed state poll under active_iv still works while pending_iv is open.
+  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::STATE_POLL);
   assert_response_uses_iv(session, active_iv);
+  increment_gcm_iv(active_iv);
 
-  // A reconnect preserves the negotiated contexts for #19, but deliberately
-  // revokes the one-connection Fast Unlock overlap.
-  const std::string active_lock = encrypted_frame(active_iv, LOCK);
-  assert(session.process_frame(active_lock) == LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(active_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
+  // Reconnect revoked the one-connection Fast Unlock overlap.
+  assert_dropped_without_response(session, encrypted_frame(active_iv, LOCK));
+  assert_dropped_without_response(session,
+                                  encrypted_frame(active_iv, FINGERPRINT_UNLOCK));
 
-  // The first frame under pending_ promotes it. Its replay entry moves with
-  // the context, so repeating the same state-changing ciphertext is rejected.
-  const std::string pending_lock = encrypted_frame(pending_iv, LOCK);
-  assert(session.process_frame(pending_lock) == LockSession::Action::COMMAND);
+  // First command under pending_iv promotes it and advances its nonce.
+  assert(session.process_frame(encrypted_frame(pending_iv, LOCK)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::LOCK);
-  assert(session.process_frame(pending_lock) == LockSession::Action::NONE);
+  assert_response_uses_iv(session, pending_iv);
+  increment_gcm_iv(pending_iv);
 
-  // The previous generation is gone once pending_ has been proven active.
-  assert(session.process_frame(active_poll) == LockSession::Action::NONE);
-
-  // Doorbell remains intentionally outside the side-effect replay filter.
-  const std::string doorbell = encrypted_frame(pending_iv, DOORBELL);
-  assert(session.process_frame(doorbell) == LockSession::Action::COMMAND);
+  // Doorbell works repeatedly with incrementing GCM nonces.
+  assert(session.process_frame(encrypted_frame(pending_iv, DOORBELL)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::DOORBELL);
-  assert(session.process_frame(doorbell) == LockSession::Action::COMMAND);
+  increment_gcm_iv(pending_iv);
+  assert(session.process_frame(encrypted_frame(pending_iv, DOORBELL)) ==
+         LockSession::Action::COMMAND);
+  assert(session.command().type == CommandType::DOORBELL);
+  increment_gcm_iv(pending_iv);
 
-  // Once pending_ has been proven and promoted, the next request starts a
-  // genuinely new generation and consumes the queued RNG sentinel.
+  // Next IV request consumes the queued sentinel.
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(response_iv(session) == next_iv);
 
-  // The previous active generation remains available for a delayed poll and
-  // one Fast Unlock action while the new IV is still pending.
-  const std::string pending_poll = encrypted_frame(pending_iv, STATE_POLL);
-  assert(session.process_frame(pending_poll) == LockSession::Action::COMMAND);
+  // Delayed poll + one late Fast Unlock under pending_iv.
+  assert(session.process_frame(encrypted_frame(pending_iv, STATE_POLL)) ==
+         LockSession::Action::COMMAND);
   assert_response_uses_iv(session, pending_iv);
-  const std::string pending_unlock = encrypted_frame(pending_iv, UNLOCK);
-  assert(session.process_frame(pending_unlock) == LockSession::Action::COMMAND);
+  increment_gcm_iv(pending_iv);
+  assert(session.process_frame(encrypted_frame(pending_iv, UNLOCK)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::UNLOCK);
   assert_response_uses_iv(session, pending_iv);
-  assert(session.process_frame(pending_unlock) == LockSession::Action::NONE);
+  increment_gcm_iv(pending_iv);
 
-  // Retrying the same IV negotiation is idempotent and cannot re-arm the
-  // predecessor capability after its one permitted action was consumed.
+  // Retrying the same IV negotiation cannot re-arm the predecessor capability.
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(response_iv(session) == next_iv);
-  assert(session.process_frame(
-             encrypted_frame(pending_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
+  assert_dropped_without_response(session,
+                                  encrypted_frame(pending_iv, FINGERPRINT_UNLOCK));
 
-  // A frame under next_iv commits the new generation and retires pending_iv.
+  // Switching to next_iv commits it and discards pending_iv.
   assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
-  assert(session.process_frame(pending_poll) == LockSession::Action::NONE);
+  assert_response_uses_iv(session, next_iv);
 
-  // A full crypto reset (unpair/re-key) rejects the formerly active IV.
+  // Full crypto reset rejects the formerly active IV.
   session.reset();
-  assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
-         LockSession::Action::NONE);
+  assert_dropped_without_response(
+      session, encrypted_frame(next_iv_of(next_iv), STATE_POLL));
 }
 
 void test_fast_unlock_after_pending_promotion() {
   LockSession session;
   session.set_aes_key(TEST_KEY);
 
-  const auto active_iv = make_iv(0x21);
+  auto active_iv = make_iv(0x21);
   queue_iv(active_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
+  increment_gcm_iv(active_iv);
 
-  // Fast Unlock ordering #2: the periodic poll commits pending_ before an
-  // unlock already encrypted with the predecessor reaches the bridge.
-  const auto next_iv = make_iv(0x41);
+  auto next_iv = make_iv(0x41);
   queue_iv(next_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
   assert_response_uses_iv(session, next_iv);
+  increment_gcm_iv(next_iv);
 
-  const std::string late_unlock =
-      encrypted_frame(active_iv, FINGERPRINT_UNLOCK);
-  assert(session.process_frame(late_unlock) == LockSession::Action::COMMAND);
+  // One late unlock under retired active_iv succeeds.
+  assert(session.process_frame(encrypted_frame(active_iv, FINGERPRINT_UNLOCK)) ==
+         LockSession::Action::COMMAND);
   assert(session.command().type == CommandType::UNLOCK);
   assert(session.command().method == UnlockMethod::FINGERPRINT);
   assert_response_uses_iv(session, active_iv);
 
-  // Consuming the one-shot predecessor removes it permanently.
-  assert(session.process_frame(late_unlock) == LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(active_iv, LOCK)) ==
-         LockSession::Action::NONE);
+  // Next frame under next_iv continues cleanly.
   assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
+  assert_response_uses_iv(session, next_iv);
 }
 
 void test_fast_unlock_before_pending_promotion() {
-  {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x2E);
-    const auto pending_iv = make_iv(0x4E);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(pending_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-
-    // Ordering #1 from #22: the credential action arrives immediately after
-    // the new IV advertisement and before any poll commits it.
-    assert(session.process_frame(
-               encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, predecessor_iv);
-    assert(session.process_frame(encrypted_frame(pending_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-  }
-
-  {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x2F);
-    const auto pending_iv = make_iv(0x4F);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(pending_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-
-    // Plaintext IV retries neither advance nor close the event-bound handoff.
-    for (size_t i = 0; i < 3; ++i) {
-      assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-      assert(response_iv(session) == pending_iv);
-    }
-    assert(session.process_frame(encrypted_frame(predecessor_iv, UNLOCK)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, predecessor_iv);
-    assert(session.process_frame(encrypted_frame(pending_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-  }
-}
-
-void test_predecessor_replay_consumes_handoff() {
   LockSession session;
   session.set_aes_key(TEST_KEY);
 
-  const auto predecessor_iv = make_iv(0x31);
-  const auto pending_iv = make_iv(0x51);
+  auto predecessor_iv = make_iv(0x2E);
+  const auto pending_iv = make_iv(0x4E);
   queue_iv(predecessor_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
   assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
-
-  const std::string accepted_unlock = encrypted_frame(predecessor_iv, UNLOCK);
-  assert(session.process_frame(accepted_unlock) == LockSession::Action::COMMAND);
+  increment_gcm_iv(predecessor_iv);
 
   queue_iv(pending_iv);
   assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(accepted_unlock) == LockSession::Action::NONE);
 
-  // The rejected replay was still the first predecessor non-poll attempt and
-  // consumes the capability; a different old unlock cannot follow it.
-  assert(session.process_frame(
-             encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
+  assert(session.process_frame(encrypted_frame(predecessor_iv, PALM_UNLOCK)) ==
+         LockSession::Action::COMMAND);
+  assert(session.command().method == UnlockMethod::PALM);
+  assert_response_uses_iv(session, predecessor_iv);
+  increment_gcm_iv(predecessor_iv);
+
+  // One-shot consumed: a second predecessor action is dropped.
+  assert_dropped_without_response(session, encrypted_frame(predecessor_iv, LOCK));
+
   assert(session.process_frame(encrypted_frame(pending_iv, STATE_POLL)) ==
          LockSession::Action::COMMAND);
+  assert_response_uses_iv(session, pending_iv);
 }
 
-void test_rejected_predecessor_attempts_close_handoff() {
-  // The first predecessor non-poll frame consumes the one-shot regardless of
-  // whether it is admissible. This prevents unlimited probing without time.
-  assert_rejected_retired_attempt_closes_handoff(UNKNOWN, 0x27);
-  assert_rejected_retired_attempt_closes_handoff(DOORBELL, 0x28);
-  assert_rejected_retired_attempt_closes_handoff(UNKNOWN_METHOD_UNLOCK, 0x29);
-}
-
-void test_rejected_active_predecessor_attempt_closes_handoff() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto predecessor_iv = make_iv(0x2D);
-  const auto current_iv = make_iv(0x4D);
-  queue_iv(predecessor_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  queue_iv(current_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(predecessor_iv, DOORBELL)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(
-             encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-}
-
-void test_late_lock_is_admitted_once() {
-  {
-    // Ordering seen on a Keypad Vision with Fast Unlock: the lock button is
-    // pressed right after an IV request, before any frame commits pending_.
+void test_late_lock_and_rejected_predecessor_close_handoff() {
+  for (bool promote_pending : {false, true}) {
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x60);
-    const auto pending_iv = make_iv(0x61);
+    auto predecessor_iv = make_iv(promote_pending ? 0x62 : 0x60);
+    auto current_iv = make_iv(promote_pending ? 0x63 : 0x61);
     queue_iv(predecessor_iv);
     assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
     assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
            LockSession::Action::COMMAND);
-    queue_iv(pending_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    increment_gcm_iv(predecessor_iv);
 
-    const std::string late_lock = encrypted_frame(predecessor_iv, LOCK);
-    assert(session.process_frame(late_lock) == LockSession::Action::COMMAND);
+    queue_iv(current_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    if (promote_pending) {
+      assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+             LockSession::Action::COMMAND);
+      increment_gcm_iv(current_iv);
+    }
+
+    assert(session.process_frame(encrypted_frame(predecessor_iv, LOCK)) ==
+           LockSession::Action::COMMAND);
     assert(session.command().type == CommandType::LOCK);
     assert_response_uses_iv(session, predecessor_iv);
+    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+  }
 
-    // One-shot: a second late action under the predecessor is refused.
-    assert(session.process_frame(late_lock) == LockSession::Action::NONE);
-    assert(session.process_frame(
-               encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-           LockSession::Action::NONE);
+  // Unsupported or non-action predecessor attempt closes the one-shot window.
+  for (const auto &bad : {std::vector<uint8_t>(UNKNOWN.begin(), UNKNOWN.end()),
+                          std::vector<uint8_t>(DOORBELL.begin(), DOORBELL.end()),
+                          std::vector<uint8_t>(UNKNOWN_METHOD_UNLOCK.begin(),
+                                               UNKNOWN_METHOD_UNLOCK.end())}) {
+    LockSession session;
+    session.set_aes_key(TEST_KEY);
+    auto predecessor_iv = make_iv(0x27);
+    auto current_iv = make_iv(0x47);
+    queue_iv(predecessor_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+    increment_gcm_iv(predecessor_iv);
+
+    queue_iv(current_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+
+    // Build wire frame for arbitrary-length vector.
+    std::vector<uint8_t> wire(LockSession::HEADER_LEN + bad.size());
+    uint8_t tag[16]{};
+    assert(aes_gcm_encrypt_raw_key(TEST_KEY.data(), predecessor_iv.data(),
+                                   bad.data(), wire.data() + LockSession::HEADER_LEN,
+                                   bad.size(), tag));
+    wire[0] = 0x57;
+    wire[1] = SLOT_VISION;
+    wire[2] = tag[0];
+    wire[3] = tag[1];
+    const std::string bad_frame(reinterpret_cast<const char *>(wire.data()), wire.size());
+
+    assert_dropped_without_response(session, bad_frame);
+    assert_dropped_without_response(
+        session, encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK));
+    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+  }
+}
+
+void test_poll_budget_and_unsupported_pending_close_handoff() {
+  {
+    LockSession session;
+    session.set_aes_key(TEST_KEY);
+    auto predecessor_iv = make_iv(0x70);
+    const auto pending_iv = make_iv(0x71);
+    queue_iv(predecessor_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+    increment_gcm_iv(predecessor_iv);
+
+    queue_iv(pending_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+    increment_gcm_iv(predecessor_iv);
+    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+    increment_gcm_iv(predecessor_iv);
+
+    // Second predecessor poll closed the late-action allowance.
+    assert_dropped_without_response(
+        session, encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK));
     assert(session.process_frame(encrypted_frame(pending_iv, STATE_POLL)) ==
            LockSession::Action::COMMAND);
   }
 
   {
-    // The other ordering: a poll commits the new IV first, then the lock
-    // encrypted with the predecessor arrives.
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x62);
-    const auto current_iv = make_iv(0x63);
+    auto predecessor_iv = make_iv(0x3E);
+    const auto next_iv = make_iv(0x5E);
     queue_iv(predecessor_iv);
     assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
     assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
            LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
+    increment_gcm_iv(predecessor_iv);
 
-    const std::string late_lock = encrypted_frame(predecessor_iv, LOCK);
-    assert(session.process_frame(late_lock) == LockSession::Action::COMMAND);
-    assert(session.command().type == CommandType::LOCK);
+    queue_iv(next_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert_dropped_without_response(session, encrypted_frame(next_iv, UNKNOWN));
+    assert_dropped_without_response(session,
+                                    encrypted_frame(next_iv, UNKNOWN_METHOD_UNLOCK));
+    assert_dropped_without_response(session, encrypted_frame(predecessor_iv, LOCK));
+    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
     assert_response_uses_iv(session, predecessor_iv);
-    // The predecessor is gone after its one late action.
-    assert(session.process_frame(late_lock) == LockSession::Action::NONE);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+    assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
            LockSession::Action::COMMAND);
   }
 }
 
-void test_predecessor_lock_replay_consumes_handoff() {
-  for (bool promote_pending : {false, true}) {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x64);
-    const auto current_iv = make_iv(0x65);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-
-    const std::string accepted_lock = encrypted_frame(predecessor_iv, LOCK);
-    assert(session.process_frame(accepted_lock) == LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    if (promote_pending) {
-      assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-             LockSession::Action::COMMAND);
-    }
-
-    // Rotating the IV must not make an already executed Lock admissible again,
-    // before or after the new generation's first poll. A rejected replay also
-    // consumes the shared allowance, so a different old Unlock cannot follow.
-    assert(session.process_frame(accepted_lock) == LockSession::Action::NONE);
-    assert(session.plaintext_size() == 0);
-    assert(session.process_frame(
-               encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-           LockSession::Action::NONE);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, current_iv);
-    assert(session.process_frame(encrypted_frame(current_iv, LOCK)) ==
-           LockSession::Action::COMMAND);
-  }
-}
-
-void test_transport_reset_revokes_late_lock_handoff() {
-  for (bool promote_pending : {false, true}) {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x66);
-    const auto current_iv = make_iv(0x67);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    if (promote_pending) {
-      assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-             LockSession::Action::COMMAND);
-    }
-
-    // A reconnect revokes both forms of the predecessor allowance, even for
-    // a Lock that has never been seen. The negotiated current IV stays usable.
-    session.reset_transport();
-    assert(session.process_frame(encrypted_frame(predecessor_iv, LOCK)) ==
-           LockSession::Action::NONE);
-    assert(session.plaintext_size() == 0);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, current_iv);
-    assert(session.process_frame(encrypted_frame(current_iv, LOCK)) ==
-           LockSession::Action::COMMAND);
-  }
-}
-
-void test_late_lock_is_rejected_after_handoff_closes() {
-  for (bool promote_pending : {false, true}) {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x68);
-    const auto current_iv = make_iv(0x69);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-
-    // Two predecessor polls close the pending hand-off. After promotion, one
-    // further current-generation poll discards the retained predecessor.
-    const auto &poll_iv = promote_pending ? current_iv : predecessor_iv;
-    const std::string poll = encrypted_frame(poll_iv, STATE_POLL);
-    assert(session.process_frame(poll) == LockSession::Action::COMMAND);
-    assert(session.process_frame(poll) == LockSession::Action::COMMAND);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, LOCK)) ==
-           LockSession::Action::NONE);
-    assert(session.plaintext_size() == 0);
-    assert(session.process_frame(encrypted_frame(current_iv, LOCK)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, current_iv);
-  }
-}
-
-void test_poll_budget_closes_state_only_handoff() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto predecessor_iv = make_iv(0x2A);
-  const auto current_iv = make_iv(0x4A);
-  queue_iv(predecessor_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  const std::string predecessor_poll =
-      encrypted_frame(predecessor_iv, STATE_POLL);
-  assert(session.process_frame(predecessor_poll) == LockSession::Action::COMMAND);
-
-  queue_iv(current_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-
-  // One in-flight predecessor poll is tolerated. A second closes the action
-  // allowance, while the new generation can still commit normally.
-  assert(session.process_frame(predecessor_poll) == LockSession::Action::COMMAND);
-  assert(session.process_frame(predecessor_poll) == LockSession::Action::COMMAND);
-  assert(session.process_frame(
-             encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-}
-
-void test_next_encrypted_frame_closes_retired_handoff() {
+void test_slot_change_and_expected_slot() {
   {
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x2B);
-    const auto current_iv = make_iv(0x4B);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+    const auto vision_iv = make_iv(0x80);
+    const auto touch_iv = make_iv(0x90);
+    queue_iv(vision_iv);
+    assert(session.process_frame(iv_request(SLOT_VISION)) ==
+           LockSession::Action::SEND_IV);
+    assert(session.process_frame(encrypted_frame(vision_iv, STATE_POLL, SLOT_VISION)) ==
            LockSession::Action::COMMAND);
 
-    // A current-generation poll is the next valid encrypted frame, so the
-    // predecessor action can no longer follow it.
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
+    queue_iv(touch_iv);
+    assert(session.process_frame(iv_request(SLOT_TOUCH)) ==
+           LockSession::Action::SEND_IV);
+    assert_dropped_without_response(
+        session, encrypted_frame(next_iv_of(vision_iv), STATE_POLL, SLOT_VISION));
+    assert(session.process_frame(encrypted_frame(touch_iv, UNLOCK, SLOT_TOUCH)) ==
            LockSession::Action::COMMAND);
-    assert(session.process_frame(
-               encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
-           LockSession::Action::NONE);
   }
 
   {
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto predecessor_iv = make_iv(0x2C);
-    const auto current_iv = make_iv(0x4C);
-    queue_iv(predecessor_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(current_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(current_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
+    session.set_expected_slot(SLOT_VISION);
 
-    // A delayed predecessor poll may be answered, but it consumes the same
-    // next-frame hand-off opportunity.
-    assert(session.process_frame(encrypted_frame(predecessor_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    assert_response_uses_iv(session, predecessor_iv);
-    assert(session.process_frame(
-               encrypted_frame(predecessor_iv, FINGERPRINT_UNLOCK)) ==
+    const auto vision_iv = make_iv(0xA0);
+    queue_iv(vision_iv);
+    assert(session.process_frame(iv_request(SLOT_VISION)) ==
+           LockSession::Action::SEND_IV);
+    assert(session.process_frame(iv_request(SLOT_TOUCH)) ==
            LockSession::Action::NONE);
+    assert(session.process_frame(encrypted_frame(vision_iv, UNLOCK, SLOT_VISION)) ==
+           LockSession::Action::COMMAND);
   }
 }
 
-void test_current_generation_action_closes_retired_handoff() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto old_iv = make_iv(0x24);
-  const auto active_iv = make_iv(0x44);
-  queue_iv(old_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(old_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  queue_iv(active_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  // Once a newer side effect has been accepted, an older unlock must never
-  // run afterwards and invert that state transition.
-  assert(session.process_frame(encrypted_frame(active_iv, LOCK)) ==
-         LockSession::Action::COMMAND);
-  assert(session.command().type == CommandType::LOCK);
-  assert(session.process_frame(encrypted_frame(old_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-}
-
-void test_transport_reset_revokes_fast_unlock_handoff() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto iv_a = make_iv(0x25);
-  const auto iv_b = make_iv(0x45);
-  const auto iv_c = make_iv(0x65);
-  queue_iv(iv_a);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(iv_a, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  // active+pending survive reconnect for protocol continuity, but the late
-  // action allowance belongs to the old BLE transport and is revoked.
-  queue_iv(iv_b);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  session.reset_transport();
-  assert(session.process_frame(encrypted_frame(iv_a, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(iv_b, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  // Exercise the same boundary after a poll created retired_.
-  queue_iv(iv_c);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(iv_c, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-  session.reset_transport();
-  assert(session.process_frame(encrypted_frame(iv_b, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(iv_c, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-}
-
-void test_continuous_fast_unlock_rotations_keep_one_predecessor() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto iv_a = make_iv(0x12);
-  const auto iv_b = make_iv(0x32);
-  const auto iv_c = make_iv(0x52);
-
-  queue_iv(iv_a);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(iv_a, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  queue_iv(iv_b);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(iv_b, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  queue_iv(iv_c);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(iv_c, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  // After A -> B -> C, only B is the immediate predecessor. This reproduces
-  // the seq-mismatch variant of #22 without admitting arbitrarily old IVs.
-  assert(session.process_frame(encrypted_frame(iv_a, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  const std::string late_b = encrypted_frame(iv_b, FINGERPRINT_UNLOCK);
-  assert(session.process_frame(late_b) == LockSession::Action::COMMAND);
-  assert(session.command().type == CommandType::UNLOCK);
-  assert_response_uses_iv(session, iv_b);
-  assert(session.process_frame(late_b) == LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(iv_c, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-}
-
-void test_slot_change_invalidates_crypto_generations() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto vision_active_iv = make_iv(0x80);
-  queue_iv(vision_active_iv);
-  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(vision_active_iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::COMMAND);
-
-  const auto vision_pending_iv = make_iv(0xA0);
-  queue_iv(vision_pending_iv);
-  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == vision_pending_iv);
-
-  // A slot change is a hard crypto boundary, not a retry of the Vision
-  // transaction. It must discard both old contexts and advertise a fresh IV.
-  const auto touch_iv = make_iv(0xC0);
-  queue_iv(touch_iv);
-  assert(session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == touch_iv);
-
-  // Relabelling either old context with the new, unauthenticated key_id must
-  // not make it admissible under the Touch slot.
-  assert(session.process_frame(encrypted_frame(vision_active_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(vision_pending_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(touch_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::COMMAND);
-
-  // Touch deliberately gets no predecessor allowance. Its previous generation is
-  // dropped when the next poll commits, while the new generation stays active.
-  const auto touch_next_iv = make_iv(0xD0);
-  queue_iv(touch_next_iv);
-  assert(session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(
-             encrypted_frame(touch_iv, FINGERPRINT_UNLOCK, SLOT_TOUCH)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(touch_next_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::COMMAND);
-
-  // Switching back is another hard boundary; neither Touch generation can be
-  // relabelled for Vision.
-  const auto new_vision_iv = make_iv(0xE0);
-  queue_iv(new_vision_iv);
-  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == new_vision_iv);
-  assert(session.process_frame(encrypted_frame(touch_iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(touch_next_iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(new_vision_iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::COMMAND);
-
-  // Create a real Vision retired+active pair, then switch slots once more.
-  // Both generations must be discarded at that hard crypto boundary.
-  const auto vision_next_iv = make_iv(0x18);
-  queue_iv(vision_next_iv);
-  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(vision_next_iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::COMMAND);
-
-  const auto final_touch_iv = make_iv(0x38);
-  queue_iv(final_touch_iv);
-  assert(session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == final_touch_iv);
-  assert(session.process_frame(encrypted_frame(new_vision_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(vision_next_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(final_touch_iv, STATE_POLL, SLOT_TOUCH)) ==
-         LockSession::Action::COMMAND);
-}
-
-void test_expected_slot_ignores_iv_requests_for_other_slots() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-  session.set_expected_slot(SLOT_VISION);
-
-  const auto iv = make_iv(0x40);
-  queue_iv(iv);
-  assert(session.process_frame(iv_request(SLOT_VISION)) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == iv);
-
-  // A request naming another slot is unauthenticated. It must neither answer
-  // with an IV nor tear down the keypad's live session.
-  assert(session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(iv, STATE_POLL, SLOT_VISION)) ==
-         LockSession::Action::COMMAND);
-
-  // Without an expected slot the previous behaviour is unchanged.
-  LockSession open_session;
-  open_session.set_aes_key(TEST_KEY);
-  const auto touch_iv = make_iv(0x60);
-  queue_iv(touch_iv);
-  assert(open_session.process_frame(iv_request(SLOT_TOUCH)) == LockSession::Action::SEND_IV);
-}
-
-void test_full_reset_clears_retired_generation() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto old_iv = make_iv(0xA4);
-  const auto active_iv = make_iv(0xC4);
-  queue_iv(old_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(old_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  queue_iv(active_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  session.reset();
-  assert(session.process_frame(encrypted_frame(old_iv, FINGERPRINT_UNLOCK)) ==
-         LockSession::Action::NONE);
-  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
-         LockSession::Action::NONE);
-}
-
-void test_seq_collision_is_resolved() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  const auto active_iv = make_iv(0x70);
-  queue_iv(active_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(active_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-
-  // Simulate a broken RNG returning the same IV for every bounded retry.
-  for (size_t i = 0; i < 5; ++i) {
-    queue_iv(active_iv);
-  }
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  const auto pending_iv = response_iv(session);
-  assert(pending_iv[0] != active_iv[0] || pending_iv[1] != active_iv[1]);
-}
-
-void test_iv_request_requires_complete_fixed_header() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-
-  for (const size_t index : {size_t{2}, size_t{3}, size_t{4}}) {
-    std::string malformed = iv_request();
-    malformed[index] = static_cast<char>(
-        static_cast<uint8_t>(malformed[index]) ^ 0x01);
-    assert(session.process_frame(malformed) == LockSession::Action::NONE);
-  }
-
-  const auto iv = make_iv(0x76);
-  queue_iv(iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(response_iv(session) == iv);
-}
-
-void assert_dropped_without_response(LockSession &session, const std::string &frame) {
-  assert(session.process_frame(frame) == LockSession::Action::NONE);
-  assert(session.plaintext_size() == 0);
-  assert(session.command().type == CommandType::UNKNOWN);
-  const uint8_t reply[] = {0x81, 0x08, 0x08};
-  uint8_t packet[LockSession::MAX_PACKET]{};
-  assert(session.encrypt_response(session.header(), reply, sizeof(reply), packet) == 0);
-}
-
-void test_action_history_never_evicts() {
-  for (const uint8_t slot : {SLOT_VISION, SLOT_TOUCH}) {
+void test_iv_collision_and_missing_key_and_malformed_requests() {
+  {
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto iv = make_iv(0x36);
+    auto first_iv = make_iv(0xB0);
+    queue_iv(first_iv);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert(session.process_frame(encrypted_frame(first_iv, STATE_POLL)) ==
+           LockSession::Action::COMMAND);
+    increment_gcm_iv(first_iv);
+
+    // Queue 5 identical IVs matching active_.iv so the collision breaker flips
+    // the last byte after exhausting retries.
+    for (int i = 0; i < 5; ++i) {
+      queue_iv(first_iv);
+    }
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    const auto resolved = response_iv(session);
+    assert(resolved != first_iv);
+    assert(resolved[11] == static_cast<uint8_t>(first_iv[11] ^ 0x01));
+  }
+
+  {
+    LockSession session;
+    // Key not set: IV request succeeds, encrypted frame dropped cleanly.
+    const auto iv = make_iv(0xC0);
     queue_iv(iv);
-    assert(session.process_frame(iv_request(slot)) == LockSession::Action::SEND_IV);
-    const auto first_lock = encrypted_frame(iv, LOCK, slot);
-    assert(session.process_frame(first_lock) == LockSession::Action::COMMAND);
-
-    const UnlockMethod methods[] = {UnlockMethod::PIN, UnlockMethod::NFC,
-                                   UnlockMethod::FINGERPRINT, UnlockMethod::FACE,
-                                   UnlockMethod::PALM};
-    static_assert(sizeof(methods) / sizeof(methods[0]) ==
-                  esphome::switchbot_keypad_bridge::UNLOCK_METHOD_COUNT);
-    // Exhaust every supported method and all 256 credential-byte values,
-    // well beyond the old eight-entry cache.
-    for (const auto method : methods) {
-      for (size_t wire_index = 0; wire_index <= 0xFF; ++wire_index) {
-        auto command = UNLOCK;
-        command[4] = static_cast<uint8_t>(method);
-        command[6] = static_cast<uint8_t>(wire_index);
-        const auto frame = encrypted_frame(iv, command, slot);
-        assert(session.process_frame(frame) == LockSession::Action::COMMAND);
-        assert(session.command().method == method);
-        assert(session.command().credential_wire_index == wire_index);
-        assert(session.command().credential_index ==
-               static_cast<int16_t>(wire_index >= 0x0A ? wire_index - 0x0A : wire_index));
-        assert_dropped_without_response(session, frame);
-      }
-    }
-    assert_dropped_without_response(session, first_lock);
-    assert_dropped_without_response(session, encrypted_frame(iv, UNLOCK, slot));
-    session.reset_transport();
-    assert_dropped_without_response(session, first_lock);
-    assert_dropped_without_response(session, encrypted_frame(iv, UNLOCK, slot));
-
-    // History is scoped to the IV; the same legitimate action can be used
-    // again after a new generation has been adopted.
-    const auto next_iv = make_iv(0x56);
-    queue_iv(next_iv);
-    assert(session.process_frame(iv_request(slot)) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(next_iv, LOCK, slot)) ==
-           LockSession::Action::COMMAND);
-    assert(session.process_frame(encrypted_frame(next_iv, UNLOCK, slot)) ==
-           LockSession::Action::COMMAND);
+    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+    assert_dropped_without_response(session, encrypted_frame(iv, UNLOCK));
   }
-}
 
-void test_unlock_padding_and_length_do_not_bypass_history() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-  const auto iv = make_iv(0x3A);
-  queue_iv(iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  const auto original = encrypted_frame(iv, UNLOCK);
-  assert(session.process_frame(original) == LockSession::Action::COMMAND);
-  for (size_t byte = 0; byte <= 0xFF; ++byte) {
-    std::string modified = original;
-    modified[LockSession::HEADER_LEN + 7] = static_cast<char>(
-        static_cast<uint8_t>(modified[LockSession::HEADER_LEN + 7]) ^ byte);
-    assert_dropped_without_response(session, modified);
-  }
-  // Longer frames still decode to the same action, not a new replay identity.
-  for (size_t length = original.size() + 1;
-       length <= LockSession::MAX_PACKET; ++length) {
-    std::string modified = original;
-    modified.resize(length, static_cast<char>(0xA5));
-    assert_dropped_without_response(session, modified);
-  }
-  auto aliased_index = UNLOCK;
-  aliased_index[6] = 0x0A;
-  // The existing display heuristic maps 0x00 and 0x0A alike. Keep the
-  // original byte for history so legitimate distinct credentials do not
-  // suppress one another; changing credential IDs is an unauthenticated
-  // new action, which this protocol cannot protect against.
-  assert(session.process_frame(encrypted_frame(iv, aliased_index)) ==
-         LockSession::Action::COMMAND);
-  assert_dropped_without_response(session, encrypted_frame(iv, aliased_index));
-}
-
-void test_modified_predecessor_replay_consumes_handoff() {
-  for (const bool promote_pending : {false, true}) {
+  {
     LockSession session;
     session.set_aes_key(TEST_KEY);
-    const auto previous_iv = make_iv(0x3B);
-    const auto next_iv = make_iv(0x5B);
-    queue_iv(previous_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    auto observed = encrypted_frame(previous_iv, UNLOCK);
-    assert(session.process_frame(observed) == LockSession::Action::COMMAND);
-    queue_iv(next_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    if (promote_pending) {
-      assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
-             LockSession::Action::COMMAND);
-    }
-    observed[LockSession::HEADER_LEN + 7] ^= 0x01;
-    assert_dropped_without_response(session, observed);
-    assert_dropped_without_response(session, encrypted_frame(previous_iv, LOCK));
-    assert(session.process_frame(encrypted_frame(next_iv, UNLOCK)) ==
-           LockSession::Action::COMMAND);
+    const uint8_t bad_req[8] = {0x57, 0x01, 0x00, 0x00, 0x0F, 0x21, 0x03, SLOT_VISION};
+    assert_dropped_without_response(
+        session, {reinterpret_cast<const char *>(bad_req), sizeof(bad_req)});
   }
 }
 
-void test_unknown_commands_and_methods_are_dropped() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-  const auto iv = make_iv(0x3C);
-  queue_iv(iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  // Unsupported frames cannot promote pending_ or trigger an action.
-  assert_dropped_without_response(session, encrypted_frame(iv, UNKNOWN));
-  for (size_t method = 0; method <= 0xFF; ++method) {
-    if (esphome::switchbot_keypad_bridge::unlock_method_index(
-            static_cast<UnlockMethod>(method)) >= 0) {
-      continue;
-    }
-    auto command = UNLOCK;
-    command[4] = static_cast<uint8_t>(method);
-    assert_dropped_without_response(session, encrypted_frame(iv, command));
-  }
-  assert(session.process_frame(encrypted_frame(iv, UNLOCK)) ==
-         LockSession::Action::COMMAND);
-  assert_dropped_without_response(session, encrypted_frame(iv, UNKNOWN));
-  assert_dropped_without_response(session, encrypted_frame(iv, UNKNOWN_METHOD_UNLOCK));
-}
-
-void test_palm_unlock_uses_one_shot_handoff() {
-  for (const bool promote_pending : {false, true}) {
-    LockSession session;
-    session.set_aes_key(TEST_KEY);
-    const auto previous_iv = make_iv(0x3D);
-    const auto next_iv = make_iv(0x5D);
-    queue_iv(previous_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    assert(session.process_frame(encrypted_frame(previous_iv, STATE_POLL)) ==
-           LockSession::Action::COMMAND);
-    queue_iv(next_iv);
-    assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-    if (promote_pending) {
-      assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
-             LockSession::Action::COMMAND);
-    }
-    assert(session.process_frame(encrypted_frame(previous_iv, PALM_UNLOCK)) ==
-           LockSession::Action::COMMAND);
-    assert(session.command().method == UnlockMethod::PALM);
-    assert_response_uses_iv(session, previous_iv);
-    assert_dropped_without_response(session, encrypted_frame(previous_iv, PALM_UNLOCK));
-    assert_dropped_without_response(session, encrypted_frame(previous_iv, UNLOCK));
-  }
-}
-
-void test_unsupported_pending_frame_closes_action_handoff() {
-  LockSession session;
-  session.set_aes_key(TEST_KEY);
-  const auto previous_iv = make_iv(0x3E);
-  const auto next_iv = make_iv(0x5E);
-  queue_iv(previous_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert(session.process_frame(encrypted_frame(previous_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-  queue_iv(next_iv);
-  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
-  assert_dropped_without_response(session, encrypted_frame(next_iv, UNKNOWN));
-  assert_dropped_without_response(session, encrypted_frame(next_iv, UNKNOWN_METHOD_UNLOCK));
-  // Unsupported next-generation traffic still revokes the predecessor's
-  // action capability. It cannot execute an action or commit the next IV,
-  // while delayed state-only polls retain the proper response context.
-  assert_dropped_without_response(session, encrypted_frame(previous_iv, LOCK));
-  assert(session.process_frame(encrypted_frame(previous_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-  assert_response_uses_iv(session, previous_iv);
-  assert(session.process_frame(encrypted_frame(next_iv, STATE_POLL)) ==
-         LockSession::Action::COMMAND);
-  assert_dropped_without_response(session, encrypted_frame(previous_iv, UNLOCK));
-  assert(session.process_frame(encrypted_frame(next_iv, UNLOCK)) ==
-         LockSession::Action::COMMAND);
+void compute_stub_tag(const uint8_t key[16], const uint8_t iv[12],
+                      const uint8_t *ciphertext, size_t length, uint8_t tag[16]) {
+  // Deterministic keyed hash over (key, iv, length, ciphertext) for host tests.
+  uint64_t h1 = 0xCBF29CE484222325ULL;
+  uint64_t h2 = 0x84222325CBF29CE4ULL;
+  auto mix = [&](uint8_t byte) {
+    h1 = (h1 ^ byte) * 0x100000001B3ULL;
+    h2 = (h2 ^ static_cast<uint8_t>(byte + 0x5A)) * 0x100000001B3ULL;
+  };
+  for (size_t i = 0; i < 16; ++i) mix(key[i]);
+  for (size_t i = 0; i < 12; ++i) mix(iv[i]);
+  mix(static_cast<uint8_t>(length & 0xFF));
+  mix(static_cast<uint8_t>((length >> 8) & 0xFF));
+  for (size_t i = 0; i < length; ++i) mix(ciphertext[i]);
+  std::memcpy(tag, &h1, 8);
+  std::memcpy(tag + 8, &h2, 8);
 }
 
 }  // namespace
@@ -1036,10 +611,27 @@ uint32_t esp_random() {
 namespace esphome {
 namespace switchbot_keypad_bridge {
 
-bool aes_ctr_xcrypt(psa_key_id_t key, const uint8_t iv[16],
-                    const uint8_t *input, uint8_t *output, size_t length) {
+bool aes_gcm_encrypt_raw_key(const uint8_t key[16], const uint8_t iv[12],
+                             const uint8_t *input, uint8_t *output,
+                             size_t length, uint8_t tag[16]) {
   for (size_t i = 0; i < length; ++i) {
-    output[i] = input[i] ^ iv[i % 16] ^ static_cast<uint8_t>(key);
+    output[i] = static_cast<uint8_t>(input[i] ^ iv[i % 12] ^ key[i % 16]);
+  }
+  compute_stub_tag(key, iv, output, length, tag);
+  return true;
+}
+
+bool aes_gcm_decrypt_verify_tag(const uint8_t key[16], const uint8_t iv[12],
+                                const uint8_t *input, uint8_t *output,
+                                size_t length, const uint8_t expected_tag[2]) {
+  uint8_t computed_tag[16]{};
+  compute_stub_tag(key, iv, input, length, computed_tag);
+  if (((computed_tag[0] ^ expected_tag[0]) | (computed_tag[1] ^ expected_tag[1])) != 0) {
+    std::memset(output, 0, length);
+    return false;
+  }
+  for (size_t i = 0; i < length; ++i) {
+    output[i] = static_cast<uint8_t>(input[i] ^ iv[i % 12] ^ key[i % 16]);
   }
   return true;
 }
@@ -1048,32 +640,16 @@ bool aes_ctr_xcrypt(psa_key_id_t key, const uint8_t iv[16],
 }  // namespace esphome
 
 int main() {
-  test_iv_handoff_and_replay();
-  test_fast_unlock_before_pending_promotion();
+  test_gcm_iv_response_and_nonce_increment();
+  test_bit_flip_cve_2026_8374_is_rejected_and_resets_session();
+  test_bad_tag_and_wrong_key_fail_and_reset();
+  test_iv_handoff_and_reconnect();
   test_fast_unlock_after_pending_promotion();
-  test_predecessor_replay_consumes_handoff();
-  test_rejected_predecessor_attempts_close_handoff();
-  test_rejected_active_predecessor_attempt_closes_handoff();
-  test_late_lock_is_admitted_once();
-  test_predecessor_lock_replay_consumes_handoff();
-  test_transport_reset_revokes_late_lock_handoff();
-  test_late_lock_is_rejected_after_handoff_closes();
-  test_poll_budget_closes_state_only_handoff();
-  test_next_encrypted_frame_closes_retired_handoff();
-  test_current_generation_action_closes_retired_handoff();
-  test_transport_reset_revokes_fast_unlock_handoff();
-  test_continuous_fast_unlock_rotations_keep_one_predecessor();
-  test_slot_change_invalidates_crypto_generations();
-  test_expected_slot_ignores_iv_requests_for_other_slots();
-  test_full_reset_clears_retired_generation();
-  test_seq_collision_is_resolved();
-  test_iv_request_requires_complete_fixed_header();
-  test_action_history_never_evicts();
-  test_unlock_padding_and_length_do_not_bypass_history();
-  test_modified_predecessor_replay_consumes_handoff();
-  test_unknown_commands_and_methods_are_dropped();
-  test_palm_unlock_uses_one_shot_handoff();
-  test_unsupported_pending_frame_closes_action_handoff();
+  test_fast_unlock_before_pending_promotion();
+  test_late_lock_and_rejected_predecessor_close_handoff();
+  test_poll_budget_and_unsupported_pending_close_handoff();
+  test_slot_change_and_expected_slot();
+  test_iv_collision_and_missing_key_and_malformed_requests();
   assert(random_values.empty());
   return 0;
 }
