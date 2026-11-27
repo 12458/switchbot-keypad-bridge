@@ -54,6 +54,9 @@ switchbot_keypad_bridge:
   # INSECURE: accept keypads still on legacy AES-CTR firmware (CVE-2026-8374).
   # GCM is still used whenever the keypad offers it. Remove once updated.
   allow_legacy_ctr: true
+  # Shorter IV life narrows the CTR forgery window. If the keypad stops working,
+  # look for 'no IV negotiated' in the logs and raise this (e.g. 3s).
+  iv_expire_after: 1s
 
   keypad_action:
     name: "Action"
