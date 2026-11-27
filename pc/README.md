@@ -80,7 +80,7 @@ cloud key and the SwitchBot app's management of the keypad are untouched.
     `cba20002-…`, bridge notifies on `cba20003-…`.
   - Advertised as `WoLock`, manufacturer data company `0x0927`, payload
     `00 10 A5 B8 00 00 00`.
-  - Session (AES-128-GCM only, no CTR fallback): keypad sends
+  - Session (AES-128-GCM only; the ESP32 bridge's optional `allow_legacy_ctr` is not available here): keypad sends
     `57 00 00 00 0F 21 03 <slot>`; bridge replies
     `01 00 01 00 <12-byte IV> 00 00 00 00`; frames are
     `57 <slot> tag[0] tag[1] AES-128-GCM(body)`, with the 12-byte IV
