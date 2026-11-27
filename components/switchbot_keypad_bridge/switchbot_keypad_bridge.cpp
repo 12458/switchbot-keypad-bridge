@@ -258,8 +258,9 @@ void SwitchbotKeypadBridge::setup() {
   }
   this->keypad_paired_ = have_keypad;
 
-  // Restore the keypad MAC + family used by the battery advert scan. Missing
-  // for keypads linked before this field existed — the scan learns it then.
+  parse_mac_pretty(this->keypad_mac_, this->keypad_mac_bytes_.data());
+
+  // Restore the keypad MAC + family used by the battery advert scan.
   this->keypad_info_pref_ =
       global_preferences->make_preference<KeypadInfo>(0x534B4D43UL /* 'SKMC' */);
   if (!this->keypad_info_pref_.load(&this->keypad_info_)) {
@@ -318,7 +319,6 @@ void SwitchbotKeypadBridge::loop() {
 
   if (this->keypad_battery_level_sensor_ != nullptr) {
     this->apply_pending_keypad_battery_();
-    this->maybe_finish_battery_scan_();
     this->maybe_start_battery_scan_();
   }
 }
@@ -371,21 +371,23 @@ void SwitchbotKeypadBridge::poll_pairing_() {
   const bool saved = this->keypad_name_pref_.save(&buf);
 
   KeypadInfo info{};
-  if (parse_mac_pretty(this->keypad_mac_, info.mac)) {
-    info.family = static_cast<uint8_t>(st.family);
-    info.valid = 1;
-  }
+  std::memcpy(info.mac, this->keypad_mac_bytes_.data(), sizeof(info.mac));
+  info.family = static_cast<uint8_t>(st.family);
+  info.valid = 1;
   this->keypad_info_ = info;
-  this->sync_expected_slot_(st.family, info.valid != 0);
+  this->sync_expected_slot_(st.family, true);
   this->keypad_state_.rearm();
-  this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
+  this->keypad_info_pref_.save(&this->keypad_info_);
+  global_preferences->sync();
 
   this->keypad_paired_ = true;
   this->last_keypad_battery_ = -1;
   // Pick the new keypad's battery up shortly, not a full interval away.
   this->next_battery_scan_at_ = millis() + 10000;
 
-  this->publish_text_or_unlinked_(this->keypad_text_sensor_, this->keypad_mac_.c_str());
+  if (this->keypad_text_sensor_ != nullptr) {
+    this->keypad_text_sensor_->publish_state(this->keypad_mac_);
+  }
   ESP_LOGI(TAG, "Linked keypad: '%s' (nvs save %s)", this->keypad_mac_.c_str(),
            saved ? "ok" : "FAILED");
 }
@@ -410,10 +412,14 @@ void SwitchbotKeypadBridge::reset_pairing() {
   this->keypad_info_ = KeypadInfo{};
   this->keypad_info_pref_.save(&this->keypad_info_);
   global_preferences->sync();
-  this->publish_text_or_unlinked_(this->keypad_text_sensor_, nullptr);
+  if (this->keypad_text_sensor_ != nullptr) {
+    this->keypad_text_sensor_->publish_state("Unlinked");
+  }
   this->keypad_paired_ = false;
-  this->reset_battery_sensor_(this->keypad_battery_level_sensor_,
-                              this->last_keypad_battery_);
+  this->last_keypad_battery_ = -1;
+  if (this->keypad_battery_level_sensor_ != nullptr) {
+    this->keypad_battery_level_sensor_->publish_state(NAN);
+  }
 
   // Invalidate any in-flight BLE session — it is keyed to the old secret —
   // and forget the learned token slot along with it.
@@ -657,37 +663,6 @@ void SwitchbotKeypadBridge::publish_doorbell_() {
   this->on_doorbell_callbacks_.call();
 }
 
-void SwitchbotKeypadBridge::save_and_sync_(ESPPreferenceObject &pref,
-                                           const KeypadInfo *value) {
-  pref.save(value);
-  global_preferences->sync();
-}
-
-void SwitchbotKeypadBridge::publish_text_or_unlinked_(
-    text_sensor::TextSensor *sensor, const char *value) {
-  if (sensor == nullptr) {
-    return;
-  }
-  sensor->publish_state((value != nullptr && value[0] != '\0') ? value : "Unlinked");
-}
-
-void SwitchbotKeypadBridge::publish_battery_if_changed_(
-    sensor::Sensor *sensor, int value, int &last, const char *label) {
-  ESP_LOGD(TAG, "%s battery: %d%%", label, value);
-  if (sensor != nullptr && value != last) {
-    last = value;
-    sensor->publish_state(static_cast<float>(value));
-  }
-}
-
-void SwitchbotKeypadBridge::reset_battery_sensor_(sensor::Sensor *sensor,
-                                                  int &last) {
-  last = -1;
-  if (sensor != nullptr) {
-    sensor->publish_state(NAN);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Battery refresh (advertisement scan)
 // ---------------------------------------------------------------------------
@@ -708,30 +683,14 @@ void SwitchbotKeypadBridge::maybe_start_battery_scan_() {
     return;
   }
 
-  const bool wants_keypad =
-      this->keypad_battery_level_sensor_ != nullptr && this->keypad_paired_;
-  if (!wants_keypad) {
-    this->next_battery_scan_at_ = now + BATTERY_SCAN_RETRY_MS;
-    return;
-  }
-
-  // The scan singleton is shared with the pairing flows (which run blocking
-  // scans), and the keypad does not advertise while it holds a connection to
-  // us — defer rather than fight either.
-  if (this->background_ble_busy_() ||
+  if (!this->keypad_paired_ || this->background_ble_busy_() ||
       NimBLEDevice::getScan()->isScanning()) {
     this->next_battery_scan_at_ = now + BATTERY_SCAN_RETRY_MS;
     return;
   }
 
-  this->battery_scan_wants_keypad_ = wants_keypad;
-  this->keypad_battery_scan_found_ = false;
-  this->battery_scan_keypad_known_ = this->keypad_info_.valid != 0;
-  if (this->battery_scan_keypad_known_) {
-    std::memcpy(this->battery_scan_keypad_mac_, this->keypad_info_.mac,
-                sizeof(this->battery_scan_keypad_mac_));
-    this->battery_scan_keypad_family_ = this->keypad_info_.family;
-  }
+  this->battery_scan_family_known_ = this->keypad_info_.valid != 0;
+  this->battery_scan_family_ = this->keypad_info_.family;
 
   NimBLEScan *scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(this->battery_scan_callbacks_, false);
@@ -753,89 +712,67 @@ void SwitchbotKeypadBridge::handle_battery_advert_(const NimBLEAdvertisedDevice 
   if (!this->battery_scan_active_.load(std::memory_order_acquire)) {
     return;
   }
+  if (addr_bytes(adv->getAddress()) != this->keypad_mac_bytes_) {
+    return;
+  }
 
-  const std::array<uint8_t, 6> mac = addr_bytes(adv->getAddress());
   const std::vector<uint8_t> sd = switchbot_service_data(adv);
-
   std::string mfr;
   if (adv->haveManufacturerData()) {
     mfr = adv->getManufacturerData();
   }
 
-  if (this->battery_scan_wants_keypad_ && !this->keypad_battery_scan_found_) {
-    bool keypad_match = false;
-    KeypadFamily family = KeypadFamily::ORIGINAL;
-    if (this->battery_scan_keypad_known_) {
-      keypad_match =
-          std::memcmp(mac.data(), this->battery_scan_keypad_mac_, mac.size()) == 0;
-      family = static_cast<KeypadFamily>(this->battery_scan_keypad_family_);
-    } else {
-      // Keypad linked before the MAC was persisted: adopt the first advert
-      // matching a known keypad signature (loop() persists it).
-      const KeypadIdent ident = identify_keypad(sd.data(), sd.size());
-      keypad_match = ident.is_keypad;
-      family = ident.family;
+  KeypadFamily family = static_cast<KeypadFamily>(this->battery_scan_family_);
+  if (!this->battery_scan_family_known_) {
+    const KeypadIdent ident = identify_keypad(sd.data(), sd.size());
+    if (!ident.is_keypad) {
+      return;
     }
-
-    if (keypad_match) {
-      const int battery = parse_keypad_battery(
-          family, sd.data(), sd.size(),
-          reinterpret_cast<const uint8_t *>(mfr.data()), mfr.size());
-      if (battery >= 0) {
-        std::lock_guard<std::mutex> lk(this->rx_mutex_);
-        this->keypad_battery_advert_value_ = battery;
-        std::memcpy(this->keypad_battery_advert_mac_, mac.data(), mac.size());
-        this->keypad_battery_advert_family_ = static_cast<uint8_t>(family);
-        this->keypad_battery_advert_pending_ = true;
-      }
-    }
+    family = ident.family;
   }
 
-}
+  const int battery = parse_keypad_battery(
+      family, sd.data(), sd.size(),
+      reinterpret_cast<const uint8_t *>(mfr.data()), mfr.size());
+  if (battery < 0) {
+    return;
+  }
 
-// ---------------------------------------------------------------------------
-// Battery advertisement scan
-// ---------------------------------------------------------------------------
+  std::lock_guard<std::mutex> lk(this->rx_mutex_);
+  this->keypad_battery_advert_value_ = battery;
+  this->keypad_battery_advert_family_ = static_cast<uint8_t>(family);
+  this->keypad_battery_advert_pending_ = true;
+}
 
 void SwitchbotKeypadBridge::apply_pending_keypad_battery_() {
   int value;
-  uint8_t mac[6];
   uint8_t family;
   {
     std::lock_guard<std::mutex> lk(this->rx_mutex_);
     if (!this->keypad_battery_advert_pending_) return;
     this->keypad_battery_advert_pending_ = false;
     value = this->keypad_battery_advert_value_;
-    std::memcpy(mac, this->keypad_battery_advert_mac_, sizeof(mac));
     family = this->keypad_battery_advert_family_;
   }
 
   if (this->keypad_info_.valid == 0) {
-    std::memcpy(this->keypad_info_.mac, mac, sizeof(this->keypad_info_.mac));
+    std::memcpy(this->keypad_info_.mac, this->keypad_mac_bytes_.data(),
+                sizeof(this->keypad_info_.mac));
     this->keypad_info_.family = family;
     this->keypad_info_.valid = 1;
     this->sync_expected_slot_(static_cast<KeypadFamily>(family), true);
-    this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
-    ESP_LOGI(TAG, "Learned keypad MAC %02X:%02X:%02X:%02X:%02X:%02X from advertisement",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    this->keypad_info_pref_.save(&this->keypad_info_);
+    global_preferences->sync();
   }
 
-  // Mark this target as satisfied; the window closes once every expected
-  // target has reported.
-  this->keypad_battery_scan_found_ = true;
-  this->publish_battery_if_changed_(this->keypad_battery_level_sensor_, value,
-                                    this->last_keypad_battery_, "Keypad");
-}
-
-void SwitchbotKeypadBridge::maybe_finish_battery_scan_() {
-  if (!this->battery_scan_active_.load(std::memory_order_acquire)) {
-    return;
-  }
-  if (this->battery_scan_wants_keypad_ && !this->keypad_battery_scan_found_) {
-    return;
-  }
   this->stop_battery_scan_();
   this->next_battery_scan_at_ = millis() + this->battery_scan_interval_ms_;
+
+  ESP_LOGD(TAG, "Keypad battery: %d%%", value);
+  if (value != this->last_keypad_battery_) {
+    this->last_keypad_battery_ = value;
+    this->keypad_battery_level_sensor_->publish_state(static_cast<float>(value));
+  }
 }
 
 void SwitchbotKeypadBridge::stop_battery_scan_() {
@@ -846,9 +783,6 @@ void SwitchbotKeypadBridge::stop_battery_scan_() {
     }
     scan->clearResults();
   }
-  this->battery_scan_wants_keypad_ = false;
-  this->keypad_battery_scan_found_ = false;
-  this->battery_scan_keypad_known_ = false;
 }
 
 bool SwitchbotKeypadBridge::background_ble_busy_() const {

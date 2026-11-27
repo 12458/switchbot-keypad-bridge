@@ -146,23 +146,15 @@ class SwitchbotKeypadBridge : public Component {
 
   // ----- Battery refresh (advertisement scan) --------------------------------
 
-  // The keypad battery level is read from its BLE advertisement.
-  // A short active scan can refresh both sensors and closes early once every
-  // configured target has been seen.
+  // The keypad battery level is read from its BLE advertisement in a short
+  // active scan window that closes as soon as the keypad reports.
   void maybe_start_battery_scan_();
-  void maybe_finish_battery_scan_();
   void stop_battery_scan_();
   void apply_pending_keypad_battery_();
   // Runs on the NimBLE host task — parses the advert and queues the result.
   void handle_battery_advert_(const NimBLEAdvertisedDevice *adv);
 
-  // ----- Battery helpers -----------------------------------------------------
-
   bool background_ble_busy_() const;
-  void save_and_sync_(ESPPreferenceObject &pref, const KeypadInfo *value);
-  void publish_text_or_unlinked_(text_sensor::TextSensor *sensor, const char *value);
-  void publish_battery_if_changed_(sensor::Sensor *sensor, int value, int &last, const char *label);
-  void reset_battery_sensor_(sensor::Sensor *sensor, int &last);
 
   // ----- BLE handles ---------------------------------------------------------
 
@@ -214,6 +206,7 @@ class SwitchbotKeypadBridge : public Component {
 
   KeypadPairer pairer_{};
   std::string keypad_mac_;
+  std::array<uint8_t, 6> keypad_mac_bytes_{};
   uint8_t keypad_key_id_{0};
   std::array<uint8_t, 16> keypad_key_{};
   uint32_t next_pair_attempt_at_{0};
@@ -259,18 +252,14 @@ class SwitchbotKeypadBridge : public Component {
   // scan window?" gate — hence atomic.
   std::atomic<bool> battery_scan_active_{false};
   BatteryScanCallbacks *battery_scan_callbacks_{nullptr};
-  std::atomic<bool> battery_scan_wants_keypad_{false};
-  std::atomic<bool> keypad_battery_scan_found_{false};
-  std::atomic<bool> battery_scan_keypad_known_{false};
-  uint8_t battery_scan_keypad_mac_[6]{};
-  uint8_t battery_scan_keypad_family_{0};
+  uint8_t battery_scan_family_{0};
+  bool battery_scan_family_known_{false};
   int last_keypad_battery_{-1};  // last published value; -1 = nothing published yet
 
   // Latest advert parsed by the NimBLE scan callback, handed to loop()
   // under rx_mutex_ (same pattern as the RX queue).
   bool keypad_battery_advert_pending_{false};
   int keypad_battery_advert_value_{-1};
-  uint8_t keypad_battery_advert_mac_[6]{};
   uint8_t keypad_battery_advert_family_{0};
 };
 
