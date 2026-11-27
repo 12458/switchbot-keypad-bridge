@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 
 from dbus_fast import BusType, Message, MessageType, Variant
@@ -190,6 +191,8 @@ class Peripheral:
         self.on_paired = on_paired
         self.initiate_pairing = initiate_pairing
         self.guard = ConnectionGuard(allowed_address)
+        self._current_path: str | None = None
+        self._backoff_until: float = 0.0
         self._on_write = on_write
         self.require_bonding = require_bonding or initiate_pairing
         self.bus: MessageBus | None = None
@@ -214,6 +217,16 @@ class Peripheral:
                 interface="org.bluez.Device1", member="Disconnect"))
         except Exception as err:  # noqa: BLE001
             log.warning("could not disconnect %s: %r", device_path, err)
+
+    def set_backoff(self, seconds: float) -> None:
+        self._backoff_until = time.monotonic() + seconds
+
+    def in_backoff(self) -> bool:
+        return time.monotonic() < self._backoff_until
+
+    def disconnect_current(self) -> None:
+        if self._current_path:
+            asyncio.ensure_future(self._disconnect(self._current_path))
 
     def notify(self, data: bytes) -> None:
         self.tx.push(data)
@@ -262,14 +275,20 @@ class Peripheral:
                 up = bool(changed["Connected"].value)
                 addr = addr_from_path(msg.path)
                 if up:
+                    if self.in_backoff():
+                        log.warning("rejecting connection from %s (auth backoff active)", addr)
+                        asyncio.ensure_future(self._disconnect(msg.path))
+                        return False
                     if not self.guard.admit(addr):
                         log.warning("rejecting connection from %s", addr)
                         asyncio.ensure_future(self._disconnect(msg.path))
                         return False
+                    self._current_path = msg.path
                     self.on_connection(True)
                     if self.initiate_pairing:
                         asyncio.ensure_future(self._pair(msg.path))
                 elif self.guard.release(addr):
+                    self._current_path = None
                     self.on_connection(False)
             if "Paired" in changed and self.on_paired:
                 self.on_paired(bool(changed["Paired"].value))

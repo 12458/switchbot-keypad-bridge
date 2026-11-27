@@ -22,16 +22,32 @@ async def run(args) -> None:
     session = LockSession(bytes.fromhex(st["shared_key"]), expected_slot=slot)
     loop = asyncio.get_running_loop()
     expiry: list[asyncio.TimerHandle] = []
+    auth_failure_streak = 0
     state = KeypadState()
     periph: Peripheral
 
     def on_write(frame: bytes) -> None:
+        nonlocal auth_failure_streak
+        if periph.in_backoff():
+            return
         action = session.process_frame(frame)
         if action is Action.SEND_IV:
             periph.notify(session.iv_response)
             return
+        if action is Action.AUTH_FAILED:
+            auth_failure_streak += 1
+            backoff_s = min(60.0, 2.0 * (2 ** min(auth_failure_streak - 1, 5)))
+            for handle in expiry:
+                handle.cancel()
+            expiry.clear()
+            periph.set_backoff(backoff_s)
+            periph.disconnect_current()
+            print(f"[{ts()}] GCM auth failed (streak={auth_failure_streak}); "
+                  f"disconnected peer and backing off {backoff_s:g}s")
+            return
         if action is not Action.COMMAND:
             return
+        auth_failure_streak = 0
         cmd = session.command
         if cmd.type is CommandType.LOCK:
             print(f"[{ts()}] LOCK")

@@ -1,14 +1,17 @@
 """Encrypted-session state machine for the emulated lock. Port of lock_session.cpp.
 
-CTR is unauthenticated: this layer deduplicates actions per IV but cannot stop a
-forged, previously unseen action (same limit as the ESP firmware).
+Uses SwitchBot's post-CVE-2026-8374 AES-128-GCM protocol exclusively (no CTR
+fallback): 12-byte big-endian incrementing IVs and 2-byte truncated GCM tags
+verified in constant time. Any tag mismatch immediately wipes all live IVs and
+returns Action.AUTH_FAILED so the caller can disconnect and apply backoff.
 """
 
 import copy
+import hmac
 import logging
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -27,40 +30,78 @@ log = logging.getLogger("skbridge.session")
 MAGIC = 0x57
 HEADER_LEN = 4
 MAX_PAYLOAD = 32
-IV_LEN = 16
+GCM_IV_LEN = 12
+GCM_MODE_BYTE = 0x01
+MAX_COMMANDS_PER_IV = 1024
 
 
 class Action(Enum):
     NONE = 0
     SEND_IV = 1
     COMMAND = 2
+    AUTH_FAILED = 3
 
 
 @dataclass(frozen=True)
 class FrameHeader:
     key_id: int
-    seq_a: int
-    seq_b: int
+    tag_a: int
+    tag_b: int
 
 
 @dataclass
 class _Ctx:
     iv: bytes = b""
-    unlock_history: set = field(default_factory=set)  # (method, wire_index)
-    lock_seen: bool = False
+    command_count: int = 0
     late_action_allowed: bool = False
     handoff_poll_seen: bool = False
     valid: bool = False
 
 
-def _xcrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    c = Cipher(algorithms.AES(key), modes.CTR(iv)).encryptor()
-    return c.update(data) + c.finalize()
+def increment_gcm_iv(iv: bytes) -> bytes:
+    """Increment a 12-byte AES-GCM IV by 1 (big-endian carry)."""
+    if len(iv) != GCM_IV_LEN:
+        raise ValueError(f"Expected {GCM_IV_LEN}-byte GCM IV, got {len(iv)}")
+    return ((int.from_bytes(iv, "big") + 1) & ((1 << 96) - 1)).to_bytes(GCM_IV_LEN, "big")
+
+
+def gcm_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
+    """Encrypt with AES-128-GCM and return (ciphertext, 2-byte tag prefix)."""
+    enc = Cipher(algorithms.AES128(key), modes.GCM(iv)).encryptor()
+    ct = enc.update(plaintext) + enc.finalize()
+    return ct, enc.tag[:2]
+
+
+def gcm_decrypt_verify(
+    key: bytes, iv: bytes, ciphertext: bytes, expected_tag: bytes
+) -> bytes | None:
+    """Decrypt AES-128-GCM and verify the 2-byte tag prefix in constant time.
+
+    OpenSSL / cryptography enforce min_tag_length >= 4 on GCM decryptors, so
+    we decrypt the CTR stream, re-encrypt to derive the authentic 16-byte GCM
+    tag via OpenSSL, and compare the 2-byte prefix in constant time.
+    """
+    if len(expected_tag) != 2 or len(iv) != GCM_IV_LEN:
+        return None
+    dec = Cipher(algorithms.AES128(key), modes.GCM(iv, b"\x00" * 16)).decryptor()
+    plaintext = dec.update(ciphertext)
+    enc = Cipher(algorithms.AES128(key), modes.GCM(iv)).encryptor()
+    ct_check = enc.update(plaintext) + enc.finalize()
+    if not (
+        hmac.compare_digest(enc.tag[:2], expected_tag)
+        and hmac.compare_digest(ct_check, ciphertext)
+    ):
+        return None
+    return plaintext
 
 
 class LockSession:
-    def __init__(self, key: bytes, rng: Callable[[int], bytes] = os.urandom,
-                 expected_slot: int | None = None) -> None:
+    def __init__(
+        self,
+        key: bytes,
+        rng: Callable[[int], bytes] = os.urandom,
+        expected_slot: int | None = None,
+    ) -> None:
         self.key = key
         self._rng = rng
         # When set, IV requests for any other slot are ignored instead of being
@@ -70,7 +111,7 @@ class LockSession:
         self.active = _Ctx()
         self.pending = _Ctx()
         self.retired = _Ctx()
-        self.iv_response = bytes([1, 0, 0, 0]) + bytes(IV_LEN)
+        self.iv_response = bytes([1, 0, GCM_MODE_BYTE, 0]) + bytes(GCM_IV_LEN + 4)
         self._response_iv: bytes | None = None
         self.header = FrameHeader(0, 0, 0)
         self.command = DecodedCommand()
@@ -127,28 +168,53 @@ class LockSession:
             log.warning("Dropping encrypted frame: no IV negotiated")
             return Action.NONE
 
-        uses_pending = self._seq_matches(self.pending)
-        uses_active = self._seq_matches(self.active)
-        uses_retired = self._seq_matches(self.retired)
-        if not (uses_pending or uses_active or uses_retired):
-            log.warning("Dropping frame: seq mismatch (cross-session replay?)")
+        ct = frame[HEADER_LEN:]
+        if len(ct) > MAX_PAYLOAD:
+            log.warning("Dropping frame with invalid payload length: %d", len(ct))
+            self.retired = _Ctx()
             return Action.NONE
+
+        wire_tag = bytes([self.header.tag_a, self.header.tag_b])
+        matched_slot: str | None = None
+        plaintext = b""
+        cmd = DecodedCommand()
+
+        for slot_name, candidate in (
+            ("pending", self.pending),
+            ("active", self.active),
+            ("retired", self.retired),
+        ):
+            if not candidate.valid or candidate.command_count >= MAX_COMMANDS_PER_IV:
+                continue
+            cand_pt = gcm_decrypt_verify(self.key, candidate.iv, ct, wire_tag)
+            if cand_pt is None:
+                continue
+            cand_cmd = decode_lock_command(cand_pt)
+            if cand_cmd.type != CommandType.UNKNOWN:
+                matched_slot = slot_name
+                plaintext = cand_pt
+                cmd = cand_cmd
+                break
+            if matched_slot is None:
+                matched_slot = slot_name
+                plaintext = cand_pt
+                cmd = cand_cmd
+
+        if matched_slot is None:
+            log.warning("GCM tag verification failed; resetting session")
+            self.reset()
+            return Action.AUTH_FAILED
+
+        uses_pending = matched_slot == "pending"
+        uses_active = matched_slot == "active"
+        uses_retired = matched_slot == "retired"
 
         if uses_active and self.retired.valid:
             self.retired = _Ctx()
         ctx = self.pending if uses_pending else self.active if uses_active else self.retired
 
-        ct = frame[HEADER_LEN:]
-        if len(ct) > MAX_PAYLOAD:
-            log.warning("Dropping frame with invalid payload length: %d", len(ct))
-            if uses_retired:
-                self.retired = _Ctx()
-            return Action.NONE
-
-        plaintext = _xcrypt(self.key, ctx.iv, ct)
         log.debug("RX %s", plaintext.hex(" "))
-        self.command = decode_lock_command(plaintext)
-        cmd = self.command
+        self.command = cmd
 
         uses_predecessor = uses_retired or (uses_active and self.pending.valid)
         is_late_action = (
@@ -185,20 +251,14 @@ class LockSession:
                 self.retired = _Ctx()
             return Action.NONE
 
-        if cmd.type in (CommandType.LOCK, CommandType.UNLOCK):
-            if self._is_replayed(ctx, cmd):
-                log.warning("Dropping repeated action within session")
-                self.command = DecodedCommand()
-                if uses_retired:
-                    self.retired = _Ctx()
-                return Action.NONE
-            self._record(ctx, cmd)
-            if uses_predecessor:
-                ctx.late_action_allowed = False
-                log.info("Accepted one late action under predecessor IV")
+        if uses_predecessor and cmd.type in (CommandType.LOCK, CommandType.UNLOCK):
+            ctx.late_action_allowed = False
+            log.info("Accepted one late action under predecessor IV")
 
         self.plaintext = plaintext
         self._response_iv = ctx.iv
+        ctx.iv = increment_gcm_iv(ctx.iv)
+        ctx.command_count += 1
 
         if uses_pending:
             retain = (
@@ -221,23 +281,23 @@ class LockSession:
             log.error("Response payload too large (%d)", len(plaintext))
             return None
         iv = self._response_iv
-        if iv is None or header.seq_a != iv[0] or header.seq_b != iv[1]:
+        if iv is None:
             log.error("Cannot encrypt response: no matching RX IV context")
             return None
-        head = bytes([0x01, header.key_id, header.seq_a, header.seq_b])
-        return head + _xcrypt(self.key, iv, plaintext)
+        self._response_iv = None
+        if not plaintext:
+            return bytes([0x01, header.key_id, header.tag_a, header.tag_b])
+        ct, tag2 = gcm_encrypt(self.key, iv, plaintext)
+        return bytes([0x01, header.key_id]) + tag2 + ct
 
     # -- internals ---------------------------------------------------------
     @staticmethod
     def _is_iv_request(frame: bytes) -> bool:
         return len(frame) >= 8 and frame[:7] == bytes([MAGIC, 0, 0, 0, 0x0F, 0x21, 0x03])
 
-    def _seq_matches(self, ctx: _Ctx) -> bool:
-        return ctx.valid and self.header.seq_a == ctx.iv[0] and self.header.seq_b == ctx.iv[1]
-
     def _ensure_pending_iv(self) -> None:
         if self.pending.valid:
-            self.iv_response = self.iv_response[:4] + self.pending.iv
+            self.iv_response = bytes([1, 0, GCM_MODE_BYTE, 0]) + self.pending.iv + bytes(4)
             return
         self.retired = _Ctx()
         if self.active.valid and self.slot_id == SLOT_VISION:
@@ -247,28 +307,25 @@ class LockSession:
             self.active.late_action_allowed = False
             self.active.handoff_poll_seen = False
 
-        iv = self._rng(IV_LEN)
+        iv = self._rng(GCM_IV_LEN)
         retries = 0
-        while self.active.valid and iv[:2] == self.active.iv[:2] and retries < 4:
-            iv = self._rng(IV_LEN)
+        while self.active.valid and iv == self.active.iv and retries < 4:
+            iv = self._rng(GCM_IV_LEN)
             retries += 1
-        if self.active.valid and iv[:2] == self.active.iv[:2]:
-            iv = iv[:1] + bytes([iv[1] ^ 0x01]) + iv[2:]
+        if self.active.valid and iv == self.active.iv:
+            iv = iv[:-1] + bytes([iv[-1] ^ 0x01])
         self.pending = _Ctx(iv=iv, valid=True)
-        self.iv_response = self.iv_response[:4] + iv
-
-    @staticmethod
-    def _is_replayed(ctx: _Ctx, cmd: DecodedCommand) -> bool:
-        if cmd.type == CommandType.LOCK:
-            return ctx.lock_seen
-        return (int(cmd.method), cmd.credential_wire_index) in ctx.unlock_history
-
-    @staticmethod
-    def _record(ctx: _Ctx, cmd: DecodedCommand) -> None:
-        if cmd.type == CommandType.LOCK:
-            ctx.lock_seen = True
-        else:
-            ctx.unlock_history.add((int(cmd.method), cmd.credential_wire_index))
+        self.iv_response = bytes([1, 0, GCM_MODE_BYTE, 0]) + iv + bytes(4)
 
 
-__all__ = ["Action", "FrameHeader", "LockSession", "UnlockMethod"]
+__all__ = [
+    "Action",
+    "FrameHeader",
+    "GCM_IV_LEN",
+    "GCM_MODE_BYTE",
+    "LockSession",
+    "UnlockMethod",
+    "gcm_decrypt_verify",
+    "gcm_encrypt",
+    "increment_gcm_iv",
+]
