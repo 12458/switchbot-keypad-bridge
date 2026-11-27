@@ -285,7 +285,6 @@ void SwitchbotKeypadBridge::setup() {
 
 void SwitchbotKeypadBridge::loop() {
   this->poll_pairing_();
-  this->apply_pending_pairing_();
   this->maybe_start_pairing_();
   this->update_rearm_timer_();
   this->update_auth_backoff_();
@@ -324,40 +323,8 @@ void SwitchbotKeypadBridge::loop() {
   }
 }
 
-void SwitchbotKeypadBridge::apply_pending_pairing_() {
-  if (this->pending_pair_apply_.exchange(false, std::memory_order_acquire)) {
-    const std::string &name = this->pending_keypad_name_;
-
-    // Persist the name so it survives a reboot and can be re-published.
-    char buf[KEYPAD_NAME_MAX] = {};
-    name.copy(buf, sizeof(buf) - 1);
-    const bool saved = this->keypad_name_pref_.save(&buf);
-
-    // Persist the keypad's MAC + family for the battery advert scan.
-    KeypadInfo info{};
-    if (parse_mac_pretty(this->pending_keypad_mac_, info.mac)) {
-      info.family = static_cast<uint8_t>(this->pending_keypad_family_);
-      info.valid = 1;
-    }
-    this->keypad_info_ = info;
-    this->sync_expected_slot_(this->pending_keypad_family_, info.valid != 0);
-    this->keypad_state_.rearm();
-    this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
-
-    this->keypad_paired_ = true;
-    this->last_keypad_battery_ = -1;
-    // Pick the new keypad's battery up shortly, not a full interval away.
-    this->next_battery_scan_at_ = millis() + 10000;
-
-    this->publish_text_or_unlinked_(this->keypad_text_sensor_, name.c_str());
-    ESP_LOGI(TAG, "Linked keypad: '%s' (nvs save %s)", name.c_str(),
-             saved ? "ok" : "FAILED");
-  }
-}
-
 void SwitchbotKeypadBridge::maybe_start_pairing_() {
-  if (this->keypad_paired_ || !this->pair_job_id_.empty() ||
-      this->is_pairing_active()) {
+  if (this->keypad_paired_ || this->is_pairing_active()) {
     return;
   }
   if (static_cast<int32_t>(millis() - this->next_pair_attempt_at_) < 0) {
@@ -374,16 +341,12 @@ void SwitchbotKeypadBridge::maybe_start_pairing_() {
 
   KeypadPairer::Request req;
   req.keypad_mac = this->keypad_mac_;
-  // The pairer takes the real family from the keypad's live advertisement;
-  // start with the longer (Vision) step list.
-  req.family = KeypadFamily::VISION;
-  req.key_id = static_cast<int>(this->keypad_key_id_);
-  req.key.assign(this->keypad_key_.begin(), this->keypad_key_.end());
+  req.key_id = this->keypad_key_id_;
+  req.key = this->keypad_key_;
   req.shared_token = this->shared_key_;
   req.esp_mac = addr_bytes(NimBLEDevice::getAddress());
 
-  this->pair_job_id_ = this->pairer_.start(std::move(req));
-  if (this->pair_job_id_.empty()) {
+  if (!this->pairer_.start(std::move(req))) {
     ESP_LOGW(TAG, "Could not start the keypad link job");
   } else {
     ESP_LOGI(TAG, "Linking keypad %s — put it in pairing mode if this fails",
@@ -392,27 +355,39 @@ void SwitchbotKeypadBridge::maybe_start_pairing_() {
 }
 
 void SwitchbotKeypadBridge::poll_pairing_() {
-  if (this->pair_job_id_.empty()) {
+  KeypadPairer::Status st;
+  if (!this->pairer_.consume_result(st)) {
     return;
   }
-  const auto state = this->pairer_.state();
-  if (state != KeypadPairer::State::SUCCESS && state != KeypadPairer::State::FAILED) {
-    return;
-  }
-  const KeypadPairer::Status st = this->pairer_.status();
-  if (st.job_id != this->pair_job_id_) {
-    return;
-  }
-  this->pair_job_id_.clear();
-  if (state == KeypadPairer::State::FAILED) {
+  if (st.state == KeypadPairer::State::FAILED) {
     ESP_LOGW(TAG, "Keypad link failed (%s); retrying in %us", st.error.c_str(),
              static_cast<unsigned>(PAIR_RETRY_MS / 1000));
     return;
   }
-  this->pending_keypad_name_ = this->keypad_mac_;
-  this->pending_keypad_mac_ = st.keypad_mac;
-  this->pending_keypad_family_ = st.family;
-  this->pending_pair_apply_.store(true, std::memory_order_release);
+
+  // Persist the linked keypad address so it survives a reboot.
+  char buf[KEYPAD_NAME_MAX] = {};
+  this->keypad_mac_.copy(buf, sizeof(buf) - 1);
+  const bool saved = this->keypad_name_pref_.save(&buf);
+
+  KeypadInfo info{};
+  if (parse_mac_pretty(this->keypad_mac_, info.mac)) {
+    info.family = static_cast<uint8_t>(st.family);
+    info.valid = 1;
+  }
+  this->keypad_info_ = info;
+  this->sync_expected_slot_(st.family, info.valid != 0);
+  this->keypad_state_.rearm();
+  this->save_and_sync_(this->keypad_info_pref_, &this->keypad_info_);
+
+  this->keypad_paired_ = true;
+  this->last_keypad_battery_ = -1;
+  // Pick the new keypad's battery up shortly, not a full interval away.
+  this->next_battery_scan_at_ = millis() + 10000;
+
+  this->publish_text_or_unlinked_(this->keypad_text_sensor_, this->keypad_mac_.c_str());
+  ESP_LOGI(TAG, "Linked keypad: '%s' (nvs save %s)", this->keypad_mac_.c_str(),
+           saved ? "ok" : "FAILED");
 }
 
 void SwitchbotKeypadBridge::reset_pairing() {
@@ -449,7 +424,6 @@ void SwitchbotKeypadBridge::reset_pairing() {
   this->keypad_state_.rearm();
 
   // Link the keypad again with the rotated key.
-  this->pair_job_id_.clear();
   this->next_pair_attempt_at_ = millis() + 2000;
   ESP_LOGI(TAG, "Reset complete — the keypad will be linked again shortly");
 }

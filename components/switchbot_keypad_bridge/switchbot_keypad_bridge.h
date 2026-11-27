@@ -216,21 +216,12 @@ class SwitchbotKeypadBridge : public Component {
   std::string keypad_mac_;
   uint8_t keypad_key_id_{0};
   std::array<uint8_t, 16> keypad_key_{};
-  std::string pair_job_id_;
   uint32_t next_pair_attempt_at_{0};
 
   // Start a link job when no keypad is linked and the retry delay elapsed.
   void maybe_start_pairing_();
-  // Observe a finished job from loop().
+  // Observe a finished job from loop() and persist its result.
   void poll_pairing_();
-  void apply_pending_pairing_();
-
-  // poll_pairing_() copies the completed job into these pending fields, then
-  // the apply block publishes entities and writes NVS in one place.
-  std::atomic<bool> pending_pair_apply_{false};
-  std::string pending_keypad_name_;
-  std::string pending_keypad_mac_;
-  KeypadFamily pending_keypad_family_{KeypadFamily::ORIGINAL};
 
   // ----- ESPHome wiring ------------------------------------------------------
 

@@ -5,11 +5,11 @@
 
 #include <cstring>
 #include <utility>
+#include <vector>
 
 #include "esphome/core/log.h"
 #include "aes_gcm.h"
 #include "ble_utils.h"
-#include "keypad_advert.h"
 #include "mac_utils.h"
 
 namespace esphome {
@@ -30,20 +30,17 @@ struct FamilyPreset {
   size_t capabilities_probe_len;
   const uint8_t *finalize_tail;
   size_t finalize_tail_len;
-  const uint8_t *enable_doorbell;     // may be nullptr (Vision-only feature)
+  const uint8_t *enable_doorbell;     // may be nullptr (Vision-only)
   size_t enable_doorbell_len;
 };
 
-constexpr uint8_t ORIGINAL_ENTER_PAIRING[]   = {0x0f, 0x52, 0x01, 0x07, 0x00};
-constexpr uint8_t ORIGINAL_FINALIZE_TAIL[]   = {0x00, 0x08, 0x09, 0x04, 0x05, 0x07};
+constexpr uint8_t ORIGINAL_ENTER_PAIRING[]    = {0x0f, 0x52, 0x01, 0x07, 0x00};
+constexpr uint8_t ORIGINAL_FINALIZE_TAIL[]    = {0x00, 0x08, 0x09, 0x04, 0x05, 0x07};
 
-constexpr uint8_t VISION_ENTER_PAIRING[]     = {0x0f, 0x53, 0x01, 0x07};
-constexpr uint8_t VISION_CAPABILITIES_PROBE[]= {0x0f, 0x53, 0x07, 0x03};
-constexpr uint8_t VISION_FINALIZE_TAIL[]     = {0x04, 0x04, 0x01, 0x05, 0x08, 0x09};
-
-// Doorbell-enable setting toggle (byte[4] = 0x02 enable / 0x01 disable),
-// captured from the official app. Vision-family only.
-constexpr uint8_t VISION_ENABLE_DOORBELL[]   = {0x0f, 0x52, 0x01, 0x09, 0x02, 0x01, 0x01};
+constexpr uint8_t VISION_ENTER_PAIRING[]      = {0x0f, 0x53, 0x01, 0x07};
+constexpr uint8_t VISION_CAPABILITIES_PROBE[] = {0x0f, 0x53, 0x07, 0x03};
+constexpr uint8_t VISION_FINALIZE_TAIL[]      = {0x04, 0x04, 0x01, 0x05, 0x08, 0x09};
+constexpr uint8_t VISION_ENABLE_DOORBELL[]    = {0x0f, 0x52, 0x01, 0x09, 0x02, 0x01, 0x01};
 
 constexpr FamilyPreset ORIGINAL_PRESET = {
     0x88, 0x69,
@@ -64,26 +61,10 @@ const FamilyPreset &preset_for(KeypadFamily f) {
   return f == KeypadFamily::VISION ? VISION_PRESET : ORIGINAL_PRESET;
 }
 
-constexpr const char *STEP_LABELS[] = {
-    "Connecting to keypad",
-    "Discovering services",
-    "Negotiating session key",
-    "Opening lock slot",
-    "Writing shared key (1/2)",
-    "Writing shared key (2/2)",
-    "Updating lock target",
-    "Finalising",
-    "Force-enabling doorbell",
-};
-constexpr uint8_t BASE_STEP_COUNT   = 8;
-constexpr uint8_t DOORBELL_STEP     = 8;
-constexpr uint8_t VISION_STEP_COUNT = 9;
-
 NimBLEAddress discover_target(const std::string &mac_pretty, uint32_t timeout_ms,
-                             KeypadIdent &ident_out) {
+                              KeypadIdent &ident_out) {
   NimBLEScan *scan = NimBLEDevice::getScan();
   configure_switchbot_scan(scan);
-
   const std::string target = upper_mac(mac_pretty);
 
   NimBLEScanResults results = scan->getResults(timeout_ms, false);
@@ -103,62 +84,82 @@ NimBLEAddress discover_target(const std::string &mac_pretty, uint32_t timeout_ms
 
 }  // namespace
 
-uint8_t KeypadPairer::step_count(KeypadFamily family) {
-  return family == KeypadFamily::VISION ? VISION_STEP_COUNT : BASE_STEP_COUNT;
+bool KeypadPairer::start(Request req) {
+  auto *req_heap = new Request(std::move(req));
+  {
+    std::lock_guard<std::mutex> lk(this->mu_);
+    if (this->status_.state == State::RUNNING) {
+      delete req_heap;
+      return false;
+    }
+    this->key_ = req_heap->key;
+    this->key_id_ = req_heap->key_id;
+    this->iv_received_ = false;
+    this->iv_rejected_mode_ = false;
+
+    if (this->ack_sem_ == nullptr) {
+      this->ack_sem_ = xSemaphoreCreateBinary();
+    }
+    while (xSemaphoreTake(this->ack_sem_, 0) == pdTRUE) { /* drain */ }
+
+    this->status_ = Status{};
+    this->status_.state = State::RUNNING;
+  }
+
+  struct TaskCtx {
+    KeypadPairer *self;
+    Request *req;
+  };
+  auto *ctx = new TaskCtx{this, req_heap};
+
+  const BaseType_t rc = xTaskCreatePinnedToCore(
+      [](void *raw) {
+        auto *c = static_cast<TaskCtx *>(raw);
+        c->self->execute_(*c->req);
+        delete c->req;
+        delete c;
+        vTaskDelete(nullptr);
+      },
+      "kp-pair", 8192, ctx, tskIDLE_PRIORITY + 2, nullptr, 0);
+
+  if (rc != pdPASS) {
+    delete ctx;
+    delete req_heap;
+    this->finish_failed_("Could not start keypad-link task");
+    return false;
+  }
+  return true;
 }
 
-const char *KeypadPairer::step_label(KeypadFamily family, uint8_t step) {
-  return step < step_count(family) ? STEP_LABELS[step] : "";
-}
-
-std::string KeypadPairer::start(Request req) {
-  const uint8_t total = step_count(req.family);
-  return this->start_job_(
-      this, std::move(req), 'p', "kp-pair", total, STEP_LABELS[0],
-      "Could not start keypad-link task", TAG, "Keypad link", &this->task_handle_,
-      [this](Request &prepared) {
-        this->key_ = prepared.key;
-        this->key_id_ = static_cast<uint8_t>(prepared.key_id);
-        this->iv_received_ = false;
-        this->iv_rejected_mode_ = false;
-
-        if (this->ack_sem_ == nullptr) {
-          this->ack_sem_ = xSemaphoreCreateBinary();
-        }
-        while (xSemaphoreTake(this->ack_sem_, 0) == pdTRUE) { /* drain */ }
-
-        this->status_keypad_mac_.clear();
-        this->status_family_ = KeypadFamily::ORIGINAL;
-      });
-}
-
-KeypadPairer::Status KeypadPairer::status() const {
+KeypadPairer::State KeypadPairer::state() const {
   std::lock_guard<std::mutex> lk(this->mu_);
-  Status out;
-  this->copy_status_base_(out);
-  out.keypad_mac = this->status_keypad_mac_;
-  out.family = this->status_family_;
-  return out;
+  return this->status_.state;
 }
 
-void KeypadPairer::set_step_(uint8_t step, const char *msg) {
-  this->mark_step_(step, msg, TAG);
+bool KeypadPairer::consume_result(Status &out) {
+  std::lock_guard<std::mutex> lk(this->mu_);
+  if (this->status_.state != State::SUCCESS &&
+      this->status_.state != State::FAILED) {
+    return false;
+  }
+  out = std::move(this->status_);
+  this->status_ = Status{};
+  return true;
 }
 
-void KeypadPairer::set_success_(const std::string &keypad_mac,
-                                KeypadFamily family) {
+void KeypadPairer::finish_success_(KeypadFamily family) {
   ESP_LOGI(TAG, "Keypad link successful");
   std::lock_guard<std::mutex> lk(this->mu_);
   this->status_.state = State::SUCCESS;
-  this->status_.step = this->status_.total;
-  this->status_.message = "Keypad linked";
   this->status_.error.clear();
-  this->status_keypad_mac_ = keypad_mac;
-  this->status_family_ = family;
+  this->status_.family = family;
 }
 
-void KeypadPairer::set_failed_(const std::string &err) {
-  this->mark_failed_(err, TAG, "Keypad link");
+void KeypadPairer::finish_failed_(const std::string &err) {
+  ESP_LOGW(TAG, "Keypad link failed: %s", err.c_str());
+  std::lock_guard<std::mutex> lk(this->mu_);
+  this->status_.state = State::FAILED;
+  this->status_.error = err;
 }
 
 void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
@@ -180,9 +181,6 @@ void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
 
 bool KeypadPairer::send_command_(NimBLERemoteCharacteristic *rx,
                                  const uint8_t *plaintext, size_t plaintext_len) {
-  if (this->key_.size() != 16) {
-    return false;
-  }
   std::vector<uint8_t> frame(4 + plaintext_len);
   uint8_t tag[16]{};
   if (!aes_gcm_encrypt_raw_key(this->key_.data(), this->iv_.data(),
@@ -206,32 +204,26 @@ bool KeypadPairer::send_command_(NimBLERemoteCharacteristic *rx,
 
 void KeypadPairer::execute_(Request &req) {
   struct KeyCleanup {
-    std::vector<uint8_t> &key_copy;
+    std::array<uint8_t, 16> &key_copy;
+    std::array<uint8_t, 12> &iv;
     Request &request;
     ~KeyCleanup() {
-      if (!key_copy.empty()) {
-        mbedtls_platform_zeroize(key_copy.data(), key_copy.size());
-        key_copy.clear();
-      }
-      if (!request.key.empty()) {
-        mbedtls_platform_zeroize(request.key.data(), request.key.size());
-        request.key.clear();
-      }
+      mbedtls_platform_zeroize(key_copy.data(), key_copy.size());
+      mbedtls_platform_zeroize(iv.data(), iv.size());
+      mbedtls_platform_zeroize(request.key.data(), request.key.size());
       mbedtls_platform_zeroize(request.shared_token.data(), request.shared_token.size());
     }
-  } cleanup{this->key_, req};
+  } key_cleanup{this->key_, this->iv_, req};
 
-  this->set_step_(0, STEP_LABELS[0]);
   KeypadIdent ident;
   NimBLEAddress target = discover_target(req.keypad_mac, 6000, ident);
   if (target.isNull()) {
-    this->set_failed_("Could not see the keypad over BLE. Keep it within 2 m and retry.");
+    this->finish_failed_("Could not see the keypad over BLE. Keep it within 2 m and retry.");
     return;
   }
 
-  // The live advertisement decides the protocol dialect; the requested
-  // family is only the fallback when the advert was not recognised.
-  const KeypadFamily family = ident.is_keypad ? ident.family : req.family;
+  // Live advertisement decides the protocol dialect; Vision is the fallback.
+  const KeypadFamily family = ident.is_keypad ? ident.family : KeypadFamily::VISION;
   ESP_LOGI(TAG, "Linking keypad as %s family", keypad_family_str(family));
   const FamilyPreset &preset = preset_for(family);
 
@@ -248,63 +240,50 @@ void KeypadPairer::execute_(Request &req) {
   SwitchbotGattConnection gatt;
   std::string error;
   if (!connect_switchbot_service(target, 10000, gatt, error)) {
-    this->set_failed_(error);
+    this->finish_failed_(error);
     return;
   }
-  NimBLEClient *client = gatt.client;
+
+  struct ClientGuard {
+    NimBLEClient *client;
+    ~ClientGuard() {
+      if (client != nullptr) {
+        client->disconnect();
+        NimBLEDevice::deleteClient(client);
+      }
+    }
+  } client_guard{gatt.client};
+
   NimBLERemoteCharacteristic *rx = gatt.rx;
   NimBLERemoteCharacteristic *tx = gatt.tx;
 
-  this->set_step_(1, STEP_LABELS[1]);
   tx->subscribe(true,
                 [this](NimBLERemoteCharacteristic *, uint8_t *data,
                        size_t length, bool /*is_notify*/) {
                   this->on_notify_(data, length);
                 });
 
-  this->set_step_(2, STEP_LABELS[2]);
   while (xSemaphoreTake(this->ack_sem_, 0) == pdTRUE) { /* drain */ }
-  uint8_t iv_req[8] = {0x57, 0x00, 0x00, 0x00, 0x0F, 0x21, 0x03,
-                       this->key_id_};
+  uint8_t iv_req[8] = {0x57, 0x00, 0x00, 0x00, 0x0F, 0x21, 0x03, this->key_id_};
   if (!rx->writeValue(iv_req, sizeof(iv_req), /*response=*/true)) {
-    client->disconnect();
-    NimBLEDevice::deleteClient(client);
-    this->set_failed_("Could not request session IV from keypad.");
+    this->finish_failed_("Could not request session IV from keypad.");
     return;
   }
   for (int i = 0; i < 6 && !this->iv_received_.load() && !this->iv_rejected_mode_.load(); ++i) {
     xSemaphoreTake(this->ack_sem_, pdMS_TO_TICKS(500));
   }
   if (this->iv_rejected_mode_.load()) {
-    client->disconnect();
-    NimBLEDevice::deleteClient(client);
-    this->set_failed_("Keypad uses legacy AES-CTR; update its firmware to an AES-GCM release (CVE-2026-8374).");
+    this->finish_failed_(
+        "Keypad uses legacy AES-CTR; update its firmware to an AES-GCM release (CVE-2026-8374).");
     return;
   }
   if (!this->iv_received_.load()) {
-    client->disconnect();
-    NimBLEDevice::deleteClient(client);
-    this->set_failed_("Keypad did not open a session. Reset it into pairing mode and retry.");
+    this->finish_failed_("Keypad did not open a session. Reset it into pairing mode and retry.");
     return;
   }
 
-  auto run_step = [&](uint8_t step, const uint8_t *pt, size_t pt_len,
-                      const char *err_msg) -> bool {
-    this->set_step_(step, STEP_LABELS[step]);
-    if (!this->send_command_(rx, pt, pt_len)) {
-      client->disconnect();
-      NimBLEDevice::deleteClient(client);
-      this->set_failed_(err_msg);
-      return false;
-    }
-    return true;
-  };
-
-  this->set_step_(3, STEP_LABELS[3]);
   if (!this->send_command_(rx, preset.enter_pairing, preset.enter_pairing_len)) {
-    client->disconnect();
-    NimBLEDevice::deleteClient(client);
-    this->set_failed_("enter_pairing rejected.");
+    this->finish_failed_("enter_pairing rejected.");
     return;
   }
   if (preset.capabilities_probe != nullptr) {
@@ -312,36 +291,35 @@ void KeypadPairer::execute_(Request &req) {
   }
   uint8_t prep[] = {0x06, 0x03};
   this->send_command_(rx, prep, sizeof(prep));
+
   uint8_t slot_init[] = {0x0F, 0x20, 0x03, preset.shared_slot, preset.slot_init_nonce};
   if (!this->send_command_(rx, slot_init, sizeof(slot_init))) {
-    client->disconnect();
-    NimBLEDevice::deleteClient(client);
-    this->set_failed_("Could not open the keypad's key slot.");
+    this->finish_failed_("Could not open the keypad's key slot.");
     return;
   }
 
-  uint8_t tok1[5 + 8];
-  tok1[0] = 0x0F; tok1[1] = 0x20; tok1[2] = 0x04;
-  tok1[3] = preset.shared_slot; tok1[4] = 0x00;
-  std::memcpy(tok1 + 5, req.shared_token.data(), 8);
-  const bool tok1_ok = run_step(4, tok1, sizeof(tok1), "Could not write shared_key (1/2).");
-  mbedtls_platform_zeroize(tok1, sizeof(tok1));
-  if (!tok1_ok) return;
-
-  uint8_t tok2[5 + 8];
-  tok2[0] = 0x0F; tok2[1] = 0x20; tok2[2] = 0x04;
-  tok2[3] = preset.shared_slot; tok2[4] = 0x01;
-  std::memcpy(tok2 + 5, req.shared_token.data() + 8, 8);
-  const bool tok2_ok = run_step(5, tok2, sizeof(tok2), "Could not write shared_key (2/2).");
-  mbedtls_platform_zeroize(tok2, sizeof(tok2));
-  if (!tok2_ok) return;
+  uint8_t tok[5 + 8];
+  tok[0] = 0x0F; tok[1] = 0x20; tok[2] = 0x04; tok[3] = preset.shared_slot;
+  for (uint8_t half = 0; half < 2; ++half) {
+    tok[4] = half;
+    std::memcpy(tok + 5, req.shared_token.data() + half * 8, 8);
+    const bool ok = this->send_command_(rx, tok, sizeof(tok));
+    mbedtls_platform_zeroize(tok + 5, 8);
+    if (!ok) {
+      this->finish_failed_(half == 0 ? "Could not write shared_key (1/2)."
+                                     : "Could not write shared_key (2/2).");
+      return;
+    }
+  }
 
   uint8_t mac_payload[3 + 6];
   mac_payload[0] = 0x06; mac_payload[1] = 0x01; mac_payload[2] = preset.shared_slot;
   std::memcpy(mac_payload + 3, req.esp_mac.data(), 6);
-  if (!run_step(6, mac_payload, sizeof(mac_payload), "Could not update target lock MAC.")) return;
+  if (!this->send_command_(rx, mac_payload, sizeof(mac_payload))) {
+    this->finish_failed_("Could not update target lock MAC.");
+    return;
+  }
 
-  this->set_step_(7, STEP_LABELS[7]);
   {
     std::vector<uint8_t> fin = {0x0f, 0x52, 0x02, 0x02, 0x10, 0xFF, 0x05, 0x06};
     fin.insert(fin.end(), preset.finalize_tail,
@@ -352,14 +330,10 @@ void KeypadPairer::execute_(Request &req) {
   this->send_command_(rx, finalize2, sizeof(finalize2));
 
   if (preset.enable_doorbell != nullptr) {
-    this->set_step_(DOORBELL_STEP, STEP_LABELS[DOORBELL_STEP]);
     this->send_command_(rx, preset.enable_doorbell, preset.enable_doorbell_len);
   }
 
-  client->disconnect();
-  NimBLEDevice::deleteClient(client);
-
-  this->set_success_(req.keypad_mac, family);
+  this->finish_success_(family);
 }
 
 }  // namespace switchbot_keypad_bridge
