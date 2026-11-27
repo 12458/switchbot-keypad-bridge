@@ -33,6 +33,7 @@ class KeypadPairer {
     State state{State::IDLE};
     std::string error;
     KeypadFamily family{KeypadFamily::ORIGINAL};
+    bool legacy_ctr{false};  // keypad negotiated AES-CTR (only when allowed)
   };
 
   struct Request {
@@ -41,6 +42,7 @@ class KeypadPairer {
     std::array<uint8_t, 16> key{};       // 16-byte AES-128 communication key
     std::array<uint8_t, 16> shared_token{};  // random session key to inject
     std::array<uint8_t, 6> esp_mac{};    // our BLE peripheral address
+    bool allow_legacy_ctr{false};        // accept AES-CTR keypads (insecure)
   };
 
   // Spawns the pairing task. Returns false if a job is already running or task
@@ -55,7 +57,7 @@ class KeypadPairer {
 
  private:
   void execute_(Request &req);
-  void finish_success_(KeypadFamily family);
+  void finish_success_(KeypadFamily family, bool legacy_ctr);
   void finish_failed_(const std::string &err);
 
   void on_notify_(const uint8_t *data, size_t length);
@@ -69,9 +71,11 @@ class KeypadPairer {
   // Per-job state touched only by the pairing task (and on_notify_ callback).
   std::array<uint8_t, 16> key_{};
   uint8_t key_id_{0};
-  std::array<uint8_t, 12> iv_{};
+  std::array<uint8_t, 16> iv_{};  // 12 bytes used under GCM
   std::atomic<bool> iv_received_{false};
   std::atomic<bool> iv_rejected_mode_{false};
+  std::atomic<bool> ctr_mode_{false};
+  bool allow_legacy_ctr_{false};
 };
 
 }  // namespace switchbot_keypad_bridge

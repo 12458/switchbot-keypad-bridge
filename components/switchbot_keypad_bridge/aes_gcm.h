@@ -24,6 +24,12 @@ bool aes_gcm_decrypt_verify_tag(const uint8_t key[16], const uint8_t iv[12],
                                 const uint8_t *input, uint8_t *output,
                                 size_t length, const uint8_t expected_tag[2]);
 
+// Legacy AES-128-CTR (pre-CVE-2026-8374 keypad firmware). CTR is symmetric, so
+// one primitive covers both directions. It provides NO authentication; it is
+// only compiled into the protocol path when `allow_legacy_ctr` is enabled.
+bool aes_ctr_xcrypt_raw_key(const uint8_t key[16], const uint8_t iv[16],
+                            const uint8_t *input, uint8_t *output, size_t length);
+
 // Increment a 12-byte AES-GCM IV by 1 (big-endian carry).
 inline void increment_gcm_iv(std::array<uint8_t, 12> &iv) {
   for (int i = static_cast<int>(iv.size()) - 1; i >= 0; --i) {

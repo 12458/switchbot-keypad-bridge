@@ -42,6 +42,15 @@ class LockSession {
     AUTH_FAILED,  // GCM tag verification failed; session reset, caller should disconnect
   };
 
+  // Select the transport cipher. Default is AES-128-GCM. Legacy AES-CTR is for
+  // keypads that have not received the CVE-2026-8374 firmware: CTR has no
+  // authentication, so only enable it deliberately. Resets the session.
+  void set_legacy_ctr(bool enabled) {
+    this->legacy_ctr_ = enabled;
+    this->reset();
+  }
+  bool legacy_ctr() const { return this->legacy_ctr_; }
+
   // Point the session at the 16-byte AES-128 shared key. The bridge owns key
   // generation and NVS persistence (including reset-pairing rotation).
   void set_aes_key(const std::array<uint8_t, AES_KEY_SIZE> &key) {
@@ -79,8 +88,8 @@ class LockSession {
   size_t plaintext_size() const { return this->plaintext_size_; }
 
   // The 20-byte session-IV response to notify after SEND_IV:
-  // [0x01, 0x00, 0x01, 0x00, IV(12), 0x00, 0x00, 0x00, 0x00].
-  // Byte 2 = 0x01 selects AES-128-GCM; bytes 4..15 are the initial 12-byte IV.
+  // GCM: [0x01, 0x00, 0x01, 0x00, IV(12), 0x00, 0x00, 0x00, 0x00].
+  // CTR: [0x01, 0x00, 0x00, 0x00, IV(16)]. Byte 2 selects the cipher.
   const uint8_t *iv_response() const { return this->iv_response_.data(); }
   size_t iv_response_size() const { return this->iv_response_.size(); }
 
@@ -92,6 +101,9 @@ class LockSession {
 
  private:
   static constexpr uint32_t MAX_COMMANDS_PER_IV = 1024;
+  static constexpr size_t AES_IV_SIZE = 16;  // GCM uses the first 12 bytes
+  static constexpr size_t CREDENTIAL_INDEX_COUNT = 256;
+  static constexpr size_t UNLOCK_HISTORY_BYTES = CREDENTIAL_INDEX_COUNT / 8;
 
   bool is_iv_request_(const std::string &frame) const;
   void ensure_pending_iv_();
@@ -113,12 +125,22 @@ class LockSession {
   // remains pending until the keypad proves it switched by authenticating a
   // frame under it.
   struct CryptoContext {
-    std::array<uint8_t, GCM_IV_SIZE> iv{};
+    std::array<uint8_t, AES_IV_SIZE> iv{};
+    // Legacy CTR only: the IV never advances, so accepted actions are
+    // remembered for the IV's lifetime to reject replays.
+    std::array<std::array<uint8_t, UNLOCK_HISTORY_BYTES>, UNLOCK_METHOD_COUNT> unlock_history{};
+    bool lock_seen{false};
     uint32_t command_count{0};
     bool late_action_allowed{false};
     bool handoff_poll_seen{false};
     bool valid{false};
   };
+
+  bool is_replayed_action_(const CryptoContext &context, const DecodedCommand &command) const;
+  void record_action_(CryptoContext &context, const DecodedCommand &command);
+  void fill_iv_response_();
+
+  bool legacy_ctr_{false};
 
   CryptoContext active_{};
   CryptoContext pending_{};
@@ -132,7 +154,7 @@ class LockSession {
 
   // Exact IV used to authenticate the most recent COMMAND (before incrementing
   // the context's IV for the next command). Consumed once by encrypt_response().
-  std::array<uint8_t, GCM_IV_SIZE> response_iv_{};
+  std::array<uint8_t, AES_IV_SIZE> response_iv_{};
   bool response_iv_valid_{false};
 
   FrameHeader header_{};

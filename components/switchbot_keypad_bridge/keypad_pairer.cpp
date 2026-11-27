@@ -147,12 +147,13 @@ bool KeypadPairer::consume_result(Status &out) {
   return true;
 }
 
-void KeypadPairer::finish_success_(KeypadFamily family) {
+void KeypadPairer::finish_success_(KeypadFamily family, bool legacy_ctr) {
   ESP_LOGI(TAG, "Keypad link successful");
   std::lock_guard<std::mutex> lk(this->mu_);
   this->status_.state = State::SUCCESS;
   this->status_.error.clear();
   this->status_.family = family;
+  this->status_.legacy_ctr = legacy_ctr;
 }
 
 void KeypadPairer::finish_failed_(const std::string &err) {
@@ -165,12 +166,16 @@ void KeypadPairer::finish_failed_(const std::string &err) {
 void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
   if (length == 20 && data[0] == 0x01 && data[1] == 0x00) {
     if (data[2] == 0x01) {
-      std::memcpy(this->iv_.data(), data + 4, this->iv_.size());
+      std::memcpy(this->iv_.data(), data + 4, 12);
+      this->ctr_mode_.store(false);
+      this->iv_received_.store(true);
+    } else if (data[2] == 0x00 && this->allow_legacy_ctr_) {
+      ESP_LOGW(TAG, "Keypad uses legacy AES-CTR (CVE-2026-8374); allowed by allow_legacy_ctr");
+      std::memcpy(this->iv_.data(), data + 4, 16);
+      this->ctr_mode_.store(true);
       this->iv_received_.store(true);
     } else {
-      ESP_LOGE(TAG,
-               "Keypad offered unsupported encryption mode 0x%02X; AES-128-GCM (0x01) is required",
-               data[2]);
+      ESP_LOGE(TAG, "Keypad offered unsupported encryption mode 0x%02X", data[2]);
       this->iv_rejected_mode_.store(true);
     }
   }
@@ -182,30 +187,46 @@ void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
 bool KeypadPairer::send_command_(NimBLERemoteCharacteristic *rx,
                                  const uint8_t *plaintext, size_t plaintext_len) {
   std::vector<uint8_t> frame(4 + plaintext_len);
-  uint8_t tag[16]{};
-  if (!aes_gcm_encrypt_raw_key(this->key_.data(), this->iv_.data(),
-                               plaintext, frame.data() + 4, plaintext_len, tag)) {
-    return false;
-  }
+  const bool ctr = this->ctr_mode_.load();
   frame[0] = 0x57;
   frame[1] = this->key_id_;
-  frame[2] = tag[0];
-  frame[3] = tag[1];
-  mbedtls_platform_zeroize(tag, sizeof(tag));
+  if (ctr) {
+    // Legacy: header carries IV[0..1]; the IV is never incremented.
+    frame[2] = this->iv_[0];
+    frame[3] = this->iv_[1];
+    if (!aes_ctr_xcrypt_raw_key(this->key_.data(), this->iv_.data(),
+                                plaintext, frame.data() + 4, plaintext_len)) {
+      return false;
+    }
+  } else {
+    uint8_t tag[16]{};
+    if (!aes_gcm_encrypt_raw_key(this->key_.data(), this->iv_.data(),
+                                 plaintext, frame.data() + 4, plaintext_len, tag)) {
+      return false;
+    }
+    frame[2] = tag[0];
+    frame[3] = tag[1];
+    mbedtls_platform_zeroize(tag, sizeof(tag));
+  }
 
   while (xSemaphoreTake(this->ack_sem_, 0) == pdTRUE) { /* drain */ }
   if (!rx->writeValue(frame.data(), frame.size(), /*response=*/true)) {
     return false;
   }
   xSemaphoreTake(this->ack_sem_, pdMS_TO_TICKS(800));
-  increment_gcm_iv(this->iv_);
+  if (!ctr) {
+    std::array<uint8_t, 12> gcm_iv;
+    std::memcpy(gcm_iv.data(), this->iv_.data(), 12);
+    increment_gcm_iv(gcm_iv);
+    std::memcpy(this->iv_.data(), gcm_iv.data(), 12);
+  }
   return true;
 }
 
 void KeypadPairer::execute_(Request &req) {
   struct KeyCleanup {
     std::array<uint8_t, 16> &key_copy;
-    std::array<uint8_t, 12> &iv;
+    std::array<uint8_t, 16> &iv;
     Request &request;
     ~KeyCleanup() {
       mbedtls_platform_zeroize(key_copy.data(), key_copy.size());
@@ -215,6 +236,8 @@ void KeypadPairer::execute_(Request &req) {
     }
   } key_cleanup{this->key_, this->iv_, req};
 
+  this->allow_legacy_ctr_ = req.allow_legacy_ctr;
+  this->ctr_mode_.store(false);
   KeypadIdent ident;
   NimBLEAddress target = discover_target(req.keypad_mac, 6000, ident);
   if (target.isNull()) {
@@ -274,7 +297,8 @@ void KeypadPairer::execute_(Request &req) {
   }
   if (this->iv_rejected_mode_.load()) {
     this->finish_failed_(
-        "Keypad uses legacy AES-CTR; update its firmware to an AES-GCM release (CVE-2026-8374).");
+        "Keypad uses legacy AES-CTR; update its firmware to an AES-GCM release (CVE-2026-8374), "
+        "or set allow_legacy_ctr: true to accept the insecure mode.");
     return;
   }
   if (!this->iv_received_.load()) {
@@ -333,7 +357,7 @@ void KeypadPairer::execute_(Request &req) {
     this->send_command_(rx, preset.enable_doorbell, preset.enable_doorbell_len);
   }
 
-  this->finish_success_(family);
+  this->finish_success_(family, this->ctr_mode_.load());
 }
 
 }  // namespace switchbot_keypad_bridge

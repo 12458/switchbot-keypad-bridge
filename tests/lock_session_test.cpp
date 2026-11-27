@@ -599,6 +599,78 @@ void compute_stub_tag(const uint8_t key[16], const uint8_t iv[12],
   std::memcpy(tag + 8, &h2, 8);
 }
 
+std::array<uint8_t, 16> make_ctr_iv(uint8_t first) {
+  std::array<uint8_t, 16> iv{};
+  for (size_t i = 0; i < iv.size(); ++i) {
+    iv[i] = static_cast<uint8_t>(first + i);
+  }
+  return iv;
+}
+
+void queue_ctr_iv(const std::array<uint8_t, 16> &iv) {
+  for (size_t i = 0; i < iv.size(); i += sizeof(uint32_t)) {
+    uint32_t word;
+    std::memcpy(&word, iv.data() + i, sizeof(word));
+    random_values.push_back(word);
+  }
+}
+
+template<size_t N>
+std::string ctr_frame(const std::array<uint8_t, 16> &iv,
+                      const std::array<uint8_t, N> &plaintext,
+                      uint8_t slot = SLOT_VISION) {
+  std::vector<uint8_t> wire(LockSession::HEADER_LEN + plaintext.size());
+  const bool ok = esphome::switchbot_keypad_bridge::aes_ctr_xcrypt_raw_key(
+      TEST_KEY.data(), iv.data(), plaintext.data(),
+      wire.data() + LockSession::HEADER_LEN, plaintext.size());
+  assert(ok);
+  wire[0] = 0x57;
+  wire[1] = slot;
+  wire[2] = iv[0];
+  wire[3] = iv[1];
+  return {reinterpret_cast<const char *>(wire.data()), wire.size()};
+}
+
+void test_legacy_ctr_session() {
+  LockSession session;
+  session.set_aes_key(TEST_KEY);
+  session.set_legacy_ctr(true);
+
+  const auto iv = make_ctr_iv(0x30);
+  queue_ctr_iv(iv);
+  assert(session.process_frame(iv_request()) == LockSession::Action::SEND_IV);
+  assert(session.iv_response_size() == 20);
+  assert(session.iv_response()[0] == 0x01 && session.iv_response()[1] == 0x00);
+  assert(session.iv_response()[2] == 0x00 && session.iv_response()[3] == 0x00);
+  assert(std::memcmp(session.iv_response() + 4, iv.data(), 16) == 0);
+
+  // Poll commits the IV; the response echoes the seq bytes and decrypts back.
+  assert(session.process_frame(ctr_frame(iv, STATE_POLL)) == LockSession::Action::COMMAND);
+  assert(session.command().type == esphome::switchbot_keypad_bridge::CommandType::STATE_POLL);
+  const uint8_t reply[3] = {0x81, 0x08, 0x08};
+  uint8_t packet[LockSession::MAX_PACKET]{};
+  assert(session.encrypt_response(session.header(), reply, sizeof(reply), packet) ==
+         LockSession::HEADER_LEN + sizeof(reply));
+  assert(packet[2] == iv[0] && packet[3] == iv[1]);
+  uint8_t back[3]{};
+  assert(esphome::switchbot_keypad_bridge::aes_ctr_xcrypt_raw_key(
+      TEST_KEY.data(), iv.data(), packet + 4, back, sizeof(back)));
+  assert(std::memcmp(back, reply, sizeof(reply)) == 0);
+
+  // The CTR IV does not advance; an unlock is accepted once and a replay of
+  // the identical frame is dropped, while a second poll still works.
+  assert(session.process_frame(ctr_frame(iv, UNLOCK)) == LockSession::Action::COMMAND);
+  assert(session.command().type == esphome::switchbot_keypad_bridge::CommandType::UNLOCK);
+  assert(session.process_frame(ctr_frame(iv, UNLOCK)) == LockSession::Action::NONE);
+  assert(session.process_frame(ctr_frame(iv, STATE_POLL)) == LockSession::Action::COMMAND);
+
+  // Unknown seq bytes are dropped without the GCM auth-failure reset.
+  auto other = iv;
+  other[0] ^= 0xFF;
+  assert(session.process_frame(ctr_frame(other, UNLOCK)) == LockSession::Action::NONE);
+  assert(session.process_frame(ctr_frame(iv, STATE_POLL)) == LockSession::Action::COMMAND);
+}
+
 }  // namespace
 
 uint32_t esp_random() {
@@ -610,6 +682,14 @@ uint32_t esp_random() {
 
 namespace esphome {
 namespace switchbot_keypad_bridge {
+
+bool aes_ctr_xcrypt_raw_key(const uint8_t key[16], const uint8_t iv[16],
+                            const uint8_t *input, uint8_t *output, size_t length) {
+  for (size_t i = 0; i < length; ++i) {
+    output[i] = static_cast<uint8_t>(input[i] ^ iv[i % 16] ^ key[(i + 5) % 16]);
+  }
+  return true;
+}
 
 bool aes_gcm_encrypt_raw_key(const uint8_t key[16], const uint8_t iv[12],
                              const uint8_t *input, uint8_t *output,
@@ -650,6 +730,7 @@ int main() {
   test_poll_budget_and_unsupported_pending_close_handoff();
   test_slot_change_and_expected_slot();
   test_iv_collision_and_missing_key_and_malformed_requests();
+  test_legacy_ctr_session();
   assert(random_values.empty());
   return 0;
 }

@@ -1,6 +1,8 @@
 #include "aes_gcm.h"
 
 #include <aes/esp_aes_gcm.h>
+#include <cstring>
+#include <mbedtls/aes.h>
 #include <mbedtls/gcm.h>
 #include <mbedtls/platform_util.h>
 
@@ -12,6 +14,28 @@ namespace switchbot_keypad_bridge {
 namespace {
 const char *const TAG = "switchbot_keypad_bridge.crypto";
 }  // namespace
+
+bool aes_ctr_xcrypt_raw_key(const uint8_t key[16], const uint8_t iv[16],
+                            const uint8_t *input, uint8_t *output, size_t length) {
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  uint8_t counter[16];
+  uint8_t stream_block[16]{};
+  size_t offset = 0;
+  std::memcpy(counter, iv, sizeof(counter));
+  int rc = mbedtls_aes_setkey_enc(&ctx, key, 128);
+  if (rc == 0) {
+    rc = mbedtls_aes_crypt_ctr(&ctx, length, &offset, counter, stream_block, input, output);
+  }
+  mbedtls_aes_free(&ctx);
+  mbedtls_platform_zeroize(counter, sizeof(counter));
+  mbedtls_platform_zeroize(stream_block, sizeof(stream_block));
+  if (rc != 0) {
+    ESP_LOGE(TAG, "AES-CTR failed (%d)", rc);
+    return false;
+  }
+  return true;
+}
 
 bool aes_gcm_encrypt_raw_key(const uint8_t key[16], const uint8_t iv[12],
                              const uint8_t *input, uint8_t *output,

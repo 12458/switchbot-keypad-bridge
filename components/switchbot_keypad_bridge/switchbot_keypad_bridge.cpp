@@ -271,6 +271,17 @@ void SwitchbotKeypadBridge::setup() {
   this->battery_scan_callbacks_ = new BatteryScanCallbacks(this);
   this->next_battery_scan_at_ = millis() + BATTERY_SCAN_RETRY_MS;
 
+  this->keypad_ctr_pref_ =
+      global_preferences->make_preference<uint8_t>(0x53435452UL /* 'SCTR' */);
+  if (!this->keypad_ctr_pref_.load(&this->keypad_ctr_)) {
+    this->keypad_ctr_ = 0;
+  }
+  const bool use_ctr = this->allow_legacy_ctr_ && this->keypad_ctr_ != 0;
+  this->session_.set_legacy_ctr(use_ctr);
+  if (this->allow_legacy_ctr_) {
+    ESP_LOGW(TAG, "allow_legacy_ctr is ON: unauthenticated AES-CTR keypads are accepted%s",
+             use_ctr ? " and the linked keypad is using it" : "");
+  }
   this->session_.set_aes_key(this->shared_key_);
   if (!this->prepare_ble_()) {
     this->mark_failed();
@@ -345,6 +356,7 @@ void SwitchbotKeypadBridge::maybe_start_pairing_() {
   req.key = this->keypad_key_;
   req.shared_token = this->shared_key_;
   req.esp_mac = addr_bytes(NimBLEDevice::getAddress());
+  req.allow_legacy_ctr = this->allow_legacy_ctr_;
 
   if (!this->pairer_.start(std::move(req))) {
     ESP_LOGW(TAG, "Could not start the keypad link job");
@@ -376,6 +388,12 @@ void SwitchbotKeypadBridge::poll_pairing_() {
   info.valid = 1;
   this->keypad_info_ = info;
   this->sync_expected_slot_(st.family, true);
+  this->keypad_ctr_ = st.legacy_ctr ? 1 : 0;
+  this->keypad_ctr_pref_.save(&this->keypad_ctr_);
+  this->session_.set_legacy_ctr(st.legacy_ctr);
+  if (st.legacy_ctr) {
+    ESP_LOGW(TAG, "Keypad linked with legacy AES-CTR (unauthenticated, CVE-2026-8374)");
+  }
   this->keypad_state_.rearm();
   this->keypad_info_pref_.save(&this->keypad_info_);
   global_preferences->sync();
@@ -411,6 +429,8 @@ void SwitchbotKeypadBridge::reset_pairing() {
   this->keypad_name_pref_.save(&empty);
   this->keypad_info_ = KeypadInfo{};
   this->keypad_info_pref_.save(&this->keypad_info_);
+  this->keypad_ctr_ = 0;
+  this->keypad_ctr_pref_.save(&this->keypad_ctr_);
   global_preferences->sync();
   if (this->keypad_text_sensor_ != nullptr) {
     this->keypad_text_sensor_->publish_state("Unlinked");
@@ -423,7 +443,7 @@ void SwitchbotKeypadBridge::reset_pairing() {
 
   // Invalidate any in-flight BLE session — it is keyed to the old secret —
   // and forget the learned token slot along with it.
-  this->session_.reset();
+  this->session_.set_legacy_ctr(false);  // also resets the session
   this->session_.forget_slot();
   this->sync_expected_slot_(KeypadFamily::ORIGINAL, false);
   this->iv_expire_pending_ = false;

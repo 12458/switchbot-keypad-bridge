@@ -51,6 +51,9 @@ switchbot_keypad_bridge:
   # Rearm Keypad Vision's passive face/palm unlock after each unlock.
   # Default: 20s. Set 0s to rearm only on confirmed lock/door closure.
   rearm_after: 20s
+  # INSECURE: accept keypads still on legacy AES-CTR firmware (CVE-2026-8374).
+  # GCM is still used whenever the keypad offers it. Remove once updated.
+  allow_legacy_ctr: true
 
   keypad_action:
     name: "Action"

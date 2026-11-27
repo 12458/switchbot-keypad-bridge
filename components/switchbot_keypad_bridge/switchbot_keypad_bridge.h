@@ -71,6 +71,7 @@ class SwitchbotKeypadBridge : public Component {
   // How long the session IV stays valid after the keypad disconnects. 0 keeps
   // it until the keypad asks for the next one (the previous behaviour).
   void set_iv_expire_after(uint32_t ms) { this->iv_expire_after_ms_ = ms; }
+  void set_allow_legacy_ctr(bool allow) { this->allow_legacy_ctr_ = allow; }
 
   // Report LOCKED on the next keypad poll, without publishing a Lock event. Safe to call from local ESPHome automations.
   void rearm();
@@ -183,6 +184,11 @@ class SwitchbotKeypadBridge : public Component {
   // passed with no reconnect: the keypad asks for a fresh IV on every
   // connection, so an IV that outlives its connection only helps an attacker.
   uint32_t iv_expire_after_ms_{5000};
+  bool allow_legacy_ctr_{false};
+  // Cipher the linked keypad negotiated (1 = legacy AES-CTR). Persisted so the
+  // lock side answers with the same cipher after a reboot.
+  uint8_t keypad_ctr_{0};
+  ESPPreferenceObject keypad_ctr_pref_;
   bool iv_expire_pending_{false};
   uint32_t iv_expire_at_{0};
   void update_iv_expiry_();

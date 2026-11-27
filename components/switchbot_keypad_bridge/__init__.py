@@ -55,6 +55,7 @@ CONF_KEYPAD_BATTERY_LEVEL = "keypad_battery_level"
 CONF_BATTERY_SCAN_INTERVAL = "battery_scan_interval"
 CONF_REARM_AFTER = "rearm_after"
 CONF_IV_EXPIRE_AFTER = "iv_expire_after"
+CONF_ALLOW_LEGACY_CTR = "allow_legacy_ctr"
 CONF_RESET_BUTTON = "reset_button"
 CONF_ON_LOCK = "on_lock"
 CONF_ON_UNLOCK = "on_unlock"
@@ -147,6 +148,10 @@ CONFIG_SCHEMA = cv.Schema(
             cv.positive_time_period_milliseconds,
             cv.Range(max=TimePeriod(milliseconds=0x7FFFFFFF)),
         ),
+        # INSECURE. Accept keypads still on pre-CVE-2026-8374 firmware that only
+        # speak unauthenticated AES-128-CTR. GCM stays preferred: CTR is used
+        # only if the keypad offers nothing else when linking.
+        cv.Optional(CONF_ALLOW_LEGACY_CTR, default=False): cv.boolean,
         cv.Optional(CONF_RESET_BUTTON): button.button_schema(
             ResetButton,
             entity_category=ENTITY_CATEGORY_CONFIG,
@@ -217,6 +222,7 @@ async def to_code(config):
     await cg.register_component(var, config)
     cg.add(var.set_rearm_after(config[CONF_REARM_AFTER].total_milliseconds))
     cg.add(var.set_iv_expire_after(config[CONF_IV_EXPIRE_AFTER].total_milliseconds))
+    cg.add(var.set_allow_legacy_ctr(config[CONF_ALLOW_LEGACY_CTR]))
     cg.add(var.set_keypad_mac(config[CONF_KEYPAD_MAC]))
     cg.add(var.set_keypad_key_id(config[CONF_KEYPAD_KEY_ID]))
     cg.add(var.set_keypad_key(cg.ArrayInitializer(*list(config[CONF_KEYPAD_KEY]))))
