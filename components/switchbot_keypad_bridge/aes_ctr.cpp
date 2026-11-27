@@ -2,6 +2,7 @@
 
 #include <aes/esp_aes_gcm.h>
 #include <mbedtls/gcm.h>
+#include <mbedtls/platform_util.h>
 
 #include "esphome/core/log.h"
 
@@ -77,21 +78,35 @@ bool aes_gcm_encrypt_raw_key(const uint8_t key[16], const uint8_t iv[12],
   return true;
 }
 
-bool aes_gcm_decrypt_raw_key(const uint8_t key[16], const uint8_t iv[12],
-                             const uint8_t *input, uint8_t *output,
-                             size_t length) {
-  uint8_t ignored_tag[16];
+bool aes_gcm_decrypt_verify_tag(const uint8_t key[16], const uint8_t iv[12],
+                                const uint8_t *input, uint8_t *output,
+                                size_t length, const uint8_t expected_tag[2]) {
+  uint8_t computed_tag[16]{};
   esp_gcm_context ctx;
   esp_aes_gcm_init(&ctx);
   int rc = esp_aes_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 128);
   if (rc == 0) {
     rc = esp_aes_gcm_crypt_and_tag(&ctx, MBEDTLS_GCM_DECRYPT, length,
                                    iv, 12, nullptr, 0,
-                                   input, output, sizeof(ignored_tag), ignored_tag);
+                                   input, output, sizeof(computed_tag), computed_tag);
   }
   esp_aes_gcm_free(&ctx);
+
+  const uint8_t diff = static_cast<uint8_t>(
+      (computed_tag[0] ^ expected_tag[0]) | (computed_tag[1] ^ expected_tag[1]));
+  mbedtls_platform_zeroize(computed_tag, sizeof(computed_tag));
+
   if (rc != 0) {
+    if (length > 0) {
+      mbedtls_platform_zeroize(output, length);
+    }
     ESP_LOGE(TAG, "AES-GCM decrypt failed (%d)", rc);
+    return false;
+  }
+  if (diff != 0) {
+    if (length > 0) {
+      mbedtls_platform_zeroize(output, length);
+    }
     return false;
   }
   return true;
