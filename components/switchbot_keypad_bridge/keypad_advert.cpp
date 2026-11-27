@@ -1,17 +1,10 @@
 #include "keypad_advert.h"
 
-#include <cstring>
-
 namespace esphome {
 namespace switchbot_keypad_bridge {
 
 const char *keypad_family_str(KeypadFamily family) {
   return family == KeypadFamily::VISION ? "vision" : "original";
-}
-
-KeypadFamily keypad_family_from_str(const char *s) {
-  return (s != nullptr && std::strcmp(s, "vision") == 0) ? KeypadFamily::VISION
-                                                         : KeypadFamily::ORIGINAL;
 }
 
 namespace {

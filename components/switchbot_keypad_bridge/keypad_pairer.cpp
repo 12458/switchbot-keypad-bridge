@@ -247,7 +247,7 @@ void KeypadPairer::execute_(Request &req) {
 
   SwitchbotGattConnection gatt;
   std::string error;
-  if (!connect_switchbot_service(target, 10000, "keypad", gatt, error)) {
+  if (!connect_switchbot_service(target, 10000, gatt, error)) {
     this->set_failed_(error);
     return;
   }

@@ -1,34 +1,9 @@
 #include "mac_utils.h"
 
-#include <cctype>
 #include <cstdio>
 
 namespace esphome {
 namespace switchbot_keypad_bridge {
-
-std::string compact_mac(const std::string &any) {
-  std::string out;
-  out.reserve(12);
-  for (char c : any) {
-    if (c == ':' || c == '-')
-      continue;
-    out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
-
-std::string pretty_mac(const std::string &raw) {
-  const std::string compact = compact_mac(raw);
-  if (compact.size() != 12) return raw;
-  std::string out;
-  out.reserve(17);
-  for (size_t i = 0; i < 12; i += 2) {
-    if (!out.empty()) out.push_back(':');
-    out.push_back(compact[i]);
-    out.push_back(compact[i + 1]);
-  }
-  return out;
-}
 
 std::string upper_mac(std::string mac) {
   for (auto &c : mac) {

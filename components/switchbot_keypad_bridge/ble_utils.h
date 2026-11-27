@@ -1,10 +1,9 @@
 #pragma once
 
-// Small NimBLE helpers shared by the bridge, the pairer and the setup UI.
+// Small NimBLE helpers shared by the bridge and the pairer.
 //
 // keypad_advert.h and mac_utils.h are deliberately NimBLE-free; everything
-// here is the glue between NimBLE types and that raw-bytes world
-// (service-data extraction, address bytes, common scan parameters).
+// here is the glue between NimBLE types and that raw-bytes world.
 
 #include "nimble_compat.h"
 
@@ -30,10 +29,6 @@ struct SwitchbotGattConnection {
 // with the legacy 0x0D00 as a fallback). Empty when not present.
 std::vector<uint8_t> switchbot_service_data(const NimBLEAdvertisedDevice *adv);
 
-// Read the SwitchBot manufacturer data after the 2-byte company id (0x0969).
-// Empty when the advert has no SwitchBot manufacturer payload.
-std::vector<uint8_t> switchbot_manufacturer_payload(const NimBLEAdvertisedDevice *adv);
-
 // Address bytes in big-endian (printed) order — NimBLE stores them reversed.
 std::array<uint8_t, 6> addr_bytes(const NimBLEAddress &addr);
 
@@ -43,7 +38,6 @@ std::array<uint8_t, 6> addr_bytes(const NimBLEAddress &addr);
 void configure_switchbot_scan(NimBLEScan *scan);
 
 bool connect_switchbot_service(const NimBLEAddress &target, uint32_t timeout_ms,
-                               const char *device_label,
                                SwitchbotGattConnection &conn,
                                std::string &error_out);
 

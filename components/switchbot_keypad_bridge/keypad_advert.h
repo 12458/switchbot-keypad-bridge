@@ -25,11 +25,8 @@ namespace switchbot_keypad_bridge {
 // advertisement — never from any cloud field.
 enum class KeypadFamily : uint8_t { ORIGINAL, VISION };
 
-// Stable wire names for the family, used to carry it between the setup UI
-// and the firmware. `keypad_family_from_str` falls back to ORIGINAL for any
-// unrecognised input.
+// Human-readable name for the keypad family ("original" or "vision").
 const char *keypad_family_str(KeypadFamily family);
-KeypadFamily keypad_family_from_str(const char *s);
 
 struct KeypadIdent {
   bool is_keypad{false};
