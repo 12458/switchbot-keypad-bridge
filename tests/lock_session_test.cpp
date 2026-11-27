@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "components/switchbot_keypad_bridge/aes_ctr.h"
+#include "components/switchbot_keypad_bridge/aes_gcm.h"
 #include "components/switchbot_keypad_bridge/lock_session.h"
 
 namespace {

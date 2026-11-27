@@ -5,7 +5,7 @@
 #include <esp_random.h>
 
 #include "esphome/core/log.h"
-#include "aes_ctr.h"
+#include "aes_gcm.h"
 #include "hex_format.h"
 
 namespace esphome {

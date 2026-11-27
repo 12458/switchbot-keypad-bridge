@@ -1,12 +1,13 @@
 #include "keypad_pairer.h"
 
 #include <host/ble_gap.h>
+#include <mbedtls/platform_util.h>
 
 #include <cstring>
 #include <utility>
 
 #include "esphome/core/log.h"
-#include "aes_ctr.h"
+#include "aes_gcm.h"
 #include "ble_utils.h"
 #include "keypad_advert.h"
 #include "mac_utils.h"
@@ -119,6 +120,7 @@ std::string KeypadPairer::start(Request req) {
         this->key_ = prepared.key;
         this->key_id_ = static_cast<uint8_t>(prepared.key_id);
         this->iv_received_ = false;
+        this->iv_rejected_mode_ = false;
 
         if (this->ack_sem_ == nullptr) {
           this->ack_sem_ = xSemaphoreCreateBinary();
@@ -161,8 +163,15 @@ void KeypadPairer::set_failed_(const std::string &err) {
 
 void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
   if (length == 20 && data[0] == 0x01 && data[1] == 0x00) {
-    std::memcpy(this->iv_.data(), data + 4, 16);
-    this->iv_received_.store(true);
+    if (data[2] == 0x01) {
+      std::memcpy(this->iv_.data(), data + 4, this->iv_.size());
+      this->iv_received_.store(true);
+    } else {
+      ESP_LOGE(TAG,
+               "Keypad offered unsupported encryption mode 0x%02X; AES-128-GCM (0x01) is required",
+               data[2]);
+      this->iv_rejected_mode_.store(true);
+    }
   }
   if (this->ack_sem_ != nullptr) {
     xSemaphoreGive(this->ack_sem_);
@@ -171,25 +180,47 @@ void KeypadPairer::on_notify_(const uint8_t *data, size_t length) {
 
 bool KeypadPairer::send_command_(NimBLERemoteCharacteristic *rx,
                                  const uint8_t *plaintext, size_t plaintext_len) {
-  std::vector<uint8_t> frame(4 + plaintext_len);
-  frame[0] = 0x57;
-  frame[1] = this->key_id_;
-  frame[2] = this->iv_[0];
-  frame[3] = this->iv_[1];
-  if (!aes_ctr_xcrypt_raw_key(this->key_.data(), this->iv_.data(),
-                              plaintext, frame.data() + 4, plaintext_len)) {
+  if (this->key_.size() != 16) {
     return false;
   }
+  std::vector<uint8_t> frame(4 + plaintext_len);
+  uint8_t tag[16]{};
+  if (!aes_gcm_encrypt_raw_key(this->key_.data(), this->iv_.data(),
+                               plaintext, frame.data() + 4, plaintext_len, tag)) {
+    return false;
+  }
+  frame[0] = 0x57;
+  frame[1] = this->key_id_;
+  frame[2] = tag[0];
+  frame[3] = tag[1];
+  mbedtls_platform_zeroize(tag, sizeof(tag));
 
   while (xSemaphoreTake(this->ack_sem_, 0) == pdTRUE) { /* drain */ }
   if (!rx->writeValue(frame.data(), frame.size(), /*response=*/true)) {
     return false;
   }
   xSemaphoreTake(this->ack_sem_, pdMS_TO_TICKS(800));
+  increment_gcm_iv(this->iv_);
   return true;
 }
 
 void KeypadPairer::execute_(Request &req) {
+  struct KeyCleanup {
+    std::vector<uint8_t> &key_copy;
+    Request &request;
+    ~KeyCleanup() {
+      if (!key_copy.empty()) {
+        mbedtls_platform_zeroize(key_copy.data(), key_copy.size());
+        key_copy.clear();
+      }
+      if (!request.key.empty()) {
+        mbedtls_platform_zeroize(request.key.data(), request.key.size());
+        request.key.clear();
+      }
+      mbedtls_platform_zeroize(request.shared_token.data(), request.shared_token.size());
+    }
+  } cleanup{this->key_, req};
+
   this->set_step_(0, STEP_LABELS[0]);
   KeypadIdent ident;
   NimBLEAddress target = discover_target(req.keypad_mac, 6000, ident);
@@ -241,8 +272,14 @@ void KeypadPairer::execute_(Request &req) {
     this->set_failed_("Could not request session IV from keypad.");
     return;
   }
-  for (int i = 0; i < 6 && !this->iv_received_.load(); ++i) {
+  for (int i = 0; i < 6 && !this->iv_received_.load() && !this->iv_rejected_mode_.load(); ++i) {
     xSemaphoreTake(this->ack_sem_, pdMS_TO_TICKS(500));
+  }
+  if (this->iv_rejected_mode_.load()) {
+    client->disconnect();
+    NimBLEDevice::deleteClient(client);
+    this->set_failed_("Keypad uses legacy AES-CTR; update its firmware to an AES-GCM release (CVE-2026-8374).");
+    return;
   }
   if (!this->iv_received_.load()) {
     client->disconnect();
@@ -287,13 +324,17 @@ void KeypadPairer::execute_(Request &req) {
   tok1[0] = 0x0F; tok1[1] = 0x20; tok1[2] = 0x04;
   tok1[3] = preset.shared_slot; tok1[4] = 0x00;
   std::memcpy(tok1 + 5, req.shared_token.data(), 8);
-  if (!run_step(4, tok1, sizeof(tok1), "Could not write shared_key (1/2).")) return;
+  const bool tok1_ok = run_step(4, tok1, sizeof(tok1), "Could not write shared_key (1/2).");
+  mbedtls_platform_zeroize(tok1, sizeof(tok1));
+  if (!tok1_ok) return;
 
   uint8_t tok2[5 + 8];
   tok2[0] = 0x0F; tok2[1] = 0x20; tok2[2] = 0x04;
   tok2[3] = preset.shared_slot; tok2[4] = 0x01;
   std::memcpy(tok2 + 5, req.shared_token.data() + 8, 8);
-  if (!run_step(5, tok2, sizeof(tok2), "Could not write shared_key (2/2).")) return;
+  const bool tok2_ok = run_step(5, tok2, sizeof(tok2), "Could not write shared_key (2/2).");
+  mbedtls_platform_zeroize(tok2, sizeof(tok2));
+  if (!tok2_ok) return;
 
   uint8_t mac_payload[3 + 6];
   mac_payload[0] = 0x06; mac_payload[1] = 0x01; mac_payload[2] = preset.shared_slot;

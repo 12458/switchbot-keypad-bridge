@@ -52,7 +52,7 @@ class KeypadPairer : private BackgroundBleJob {
     std::string                  keypad_mac;       // pretty form, e.g. "B0:E9:FE:..."
     KeypadFamily                 family{KeypadFamily::ORIGINAL};
     int                          key_id{0};        // 0x88 / 0xC6 / ... from cloud
-    std::vector<uint8_t>         key;              // 16-byte AES-CTR key from cloud
+    std::vector<uint8_t>         key;              // 16-byte AES-128 key from cloud
     std::array<uint8_t, 16>      shared_token{};   // the random key we inject
     std::array<uint8_t, 6>       esp_mac{};        // our BLE peripheral address
   };
@@ -85,13 +85,14 @@ class KeypadPairer : private BackgroundBleJob {
   void set_success_(const std::string &keypad_mac, KeypadFamily family);
   void set_failed_(const std::string &err);
 
-  // BLE notification sink: we look for the 20-byte session-IV response
-  // (`01 00 00 00 <IV[16]>`) and stash the IV. Everything else just
-  // releases the ACK semaphore so `send_command_` can move on.
+  // BLE notification sink: we look for the 20-byte AES-GCM session-IV response
+  // (`01 00 01 00 <IV[12]> <pad[4]>`) and stash the 12-byte IV. Everything
+  // else just releases the ACK semaphore so `send_command_` can move on.
   void on_notify_(const uint8_t *data, size_t length);
 
-  // One encrypted BLE write + best-effort ACK wait. plaintext is
-  // encrypted in place with AES-128-CTR using `key_` and `iv_`.
+  // One encrypted BLE write + best-effort ACK wait. plaintext is encrypted
+  // with AES-128-GCM using `key_` and `iv_`, placing tag[0..1] in the header
+  // and incrementing `iv_` big-endian by +1 afterwards.
   bool send_command_(NimBLERemoteCharacteristic *rx,
                      const uint8_t *plaintext, size_t plaintext_len);
 
@@ -106,8 +107,9 @@ class KeypadPairer : private BackgroundBleJob {
   // ----- Per-job state, only touched by the task -----
   std::vector<uint8_t> key_;                // copy of req.key
   uint8_t              key_id_{0};
-  std::array<uint8_t, 16> iv_{};            // session IV; valid once iv_received_
+  std::array<uint8_t, 12> iv_{};            // 12-byte GCM IV; valid once iv_received_
   std::atomic<bool>    iv_received_{false};
+  std::atomic<bool>    iv_rejected_mode_{false};
 };
 
 }  // namespace switchbot_keypad_bridge
